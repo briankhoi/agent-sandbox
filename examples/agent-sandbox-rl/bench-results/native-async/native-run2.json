@@ -1,0 +1,146 @@
+{
+  "arm": "native",
+  "async_claims": 160,
+  "async_exec_client": true,
+  "burst": {
+    "acquire_p50_s": 0.9732113329228014,
+    "acquire_s": {
+      "max": 1.5803300831466913,
+      "n": 156,
+      "p50": 0.9732113329228014,
+      "p90": 1.3368898329790682,
+      "p99": 1.5684880871092899
+    },
+    "acquired": 156,
+    "claims_per_s": 98.71355463244673,
+    "cpu_ms_per_claim": 3.7476410256410246,
+    "cpu_s": 0.5846319999999998,
+    "last_acquire_s": 1.5803300831466913,
+    "loop_lag_s": {
+      "max": 0.019293750412762163,
+      "n": 215,
+      "p50": 0.0005948341079056261,
+      "p90": 0.0013428336568176743,
+      "p99": 0.007095072874799384
+    },
+    "n": 156,
+    "peak_fds": 134,
+    "peak_rss_mb": 185.3,
+    "peak_threads": 4,
+    "ttfi_p50_s": 1.250442770542577,
+    "ttfi_s": {
+      "max": 2.349172624759376,
+      "n": 156,
+      "p50": 1.250442770542577,
+      "p90": 1.716222416376695,
+      "p99": 1.897165316203606
+    },
+    "wall_s": 2.3493809578940272
+  },
+  "error_samples": [],
+  "errors": 0,
+  "exec": {
+    "1280": {
+      "completed": 1770,
+      "cpu_ms_per_exec": 2.1186225988700573,
+      "cpu_s": 3.749962000000002,
+      "cpu_util": 0.24999814442387888,
+      "cpu_window_s": 14.99995933426544,
+      "errors": 0,
+      "execs_per_s": 118.0,
+      "latency_p50_s": 6.552276145899668,
+      "latency_p99_s": 10.35765934543218,
+      "level": 1280,
+      "loop_lag_p99_s": 0.008011080701835488,
+      "peak_fds": 1425,
+      "peak_rss_mb": 478.8,
+      "peak_threads": 4,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "160": {
+      "completed": 2752,
+      "cpu_ms_per_exec": 1.9134781976744182,
+      "cpu_s": 5.265891999999999,
+      "cpu_util": 0.3510445794515142,
+      "cpu_window_s": 15.00063612498343,
+      "errors": 0,
+      "execs_per_s": 183.46666666666667,
+      "latency_p50_s": 0.8174855837132782,
+      "latency_p99_s": 2.81964213100262,
+      "level": 160,
+      "loop_lag_p99_s": 0.0067249458702280645,
+      "peak_fds": 240,
+      "peak_rss_mb": 220.4,
+      "peak_threads": 4,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "640": {
+      "completed": 2348,
+      "cpu_ms_per_exec": 2.0731022146507665,
+      "cpu_s": 4.867644,
+      "cpu_util": 0.3245098145382579,
+      "cpu_window_s": 14.999990083277225,
+      "errors": 0,
+      "execs_per_s": 156.53333333333333,
+      "latency_p50_s": 3.979869063012302,
+      "latency_p99_s": 5.272589473258705,
+      "level": 640,
+      "loop_lag_p99_s": 0.00698577902745456,
+      "peak_fds": 736,
+      "peak_rss_mb": 445.9,
+      "peak_threads": 4,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    }
+  },
+  "fd_limit": 1048576,
+  "label": "native-run2",
+  "leaks": {
+    "claims_left": 0,
+    "leases_left": 0,
+    "pool_threads_left": 0
+  },
+  "path_ok": true,
+  "pool_workers": 3856,
+  "provenance": {
+    "cpu_count": 14,
+    "dirty": false,
+    "head": "437e33c64653a14279765ea3063167e6d08528ee",
+    "platform": "darwin",
+    "python": "3.14.3",
+    "rl_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/examples/agent-sandbox-rl/agent_sandbox_rl/__init__.py",
+    "sdk_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/clients/python/agentic-sandbox-client/k8s_agent_sandbox/__init__.py",
+    "smoke": false,
+    "tree": "17091e372c79db90ce891ec739172f23b72bb439"
+  },
+  "release_s": 0.08079016720876098,
+  "run": 2,
+  "serial": {
+    "acquire_s": [
+      0.08461412508040667,
+      0.03439308423548937,
+      0.05272479122504592,
+      0.047891249880194664
+    ],
+    "floor_s": 0.047891249880194664
+  },
+  "settings": {
+    "exec_levels": [
+      160,
+      640,
+      1280
+    ],
+    "exec_measure_s": 15.0,
+    "exec_warmup_s": 3.0,
+    "images": 40,
+    "per_image": 4,
+    "serial_claims": 4
+  },
+  "sync_claims": 0,
+  "warm": {
+    "pods_in_namespace": 160,
+    "warm_wait_s": 5.122884166892618
+  }
+}

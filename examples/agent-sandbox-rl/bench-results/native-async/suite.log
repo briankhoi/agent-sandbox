@@ -1,0 +1,12 @@
+13:05:49 native-run1
+native-run1: errors=0 exception=None
+13:07:04 threaded-run1
+threaded-run1: errors=0 exception=None
+13:08:17 threaded-run2
+threaded-run2: errors=0 exception=None
+13:09:36 native-run2
+native-run2: errors=0 exception=None
+13:10:50 native-run3
+native-run3: errors=0 exception=None
+13:12:00 threaded-run3
+threaded-run3: errors=0 exception=None

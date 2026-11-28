@@ -1,0 +1,146 @@
+{
+  "arm": "threaded",
+  "async_claims": 0,
+  "async_exec_client": false,
+  "burst": {
+    "acquire_p50_s": 0.6596169581171125,
+    "acquire_s": {
+      "max": 1.3392379167489707,
+      "n": 156,
+      "p50": 0.6596169581171125,
+      "p90": 1.136737999971956,
+      "p99": 1.339208922837861
+    },
+    "acquired": 156,
+    "claims_per_s": 116.48415718298463,
+    "cpu_ms_per_claim": 7.075326923076925,
+    "cpu_s": 1.1037510000000001,
+    "last_acquire_s": 1.3392379167489707,
+    "loop_lag_s": {
+      "max": 0.07471966674551368,
+      "n": 310,
+      "p50": 0.0008598959632217882,
+      "p90": 0.0015813165437430147,
+      "p99": 0.009924956755712658
+    },
+    "n": 156,
+    "peak_fds": 231,
+    "peak_rss_mb": 183.2,
+    "peak_threads": 163,
+    "ttfi_p50_s": 1.0662928123492748,
+    "ttfi_s": {
+      "max": 3.5064922077581286,
+      "n": 156,
+      "p50": 1.0662928123492748,
+      "p90": 1.5297002913430333,
+      "p99": 2.297099031112155
+    },
+    "wall_s": 3.5066267498768866
+  },
+  "error_samples": [],
+  "errors": 0,
+  "exec": {
+    "1280": {
+      "completed": 620,
+      "cpu_ms_per_exec": 5.310670967741939,
+      "cpu_s": 3.2926160000000024,
+      "cpu_util": 0.21951360227733777,
+      "cpu_window_s": 14.99959895806387,
+      "errors": 0,
+      "execs_per_s": 41.333333333333336,
+      "latency_p50_s": 11.7753492500633,
+      "latency_p99_s": 20.610856453669253,
+      "level": 1280,
+      "loop_lag_p99_s": 0.005233564032241713,
+      "peak_fds": 3064,
+      "peak_rss_mb": 422.8,
+      "peak_threads": 1287,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "160": {
+      "completed": 2642,
+      "cpu_ms_per_exec": 3.879540878122635,
+      "cpu_s": 10.249747000000001,
+      "cpu_util": 0.6833432214254276,
+      "cpu_window_s": 14.99941270891577,
+      "errors": 0,
+      "execs_per_s": 176.13333333333333,
+      "latency_p50_s": 0.8423277703113854,
+      "latency_p99_s": 1.8891321992687895,
+      "level": 160,
+      "loop_lag_p99_s": 0.00509085050318396,
+      "peak_fds": 1238,
+      "peak_rss_mb": 138.8,
+      "peak_threads": 168,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "640": {
+      "completed": 2618,
+      "cpu_ms_per_exec": 3.6004022154316284,
+      "cpu_s": 9.425853000000004,
+      "cpu_util": 0.6283558743128372,
+      "cpu_window_s": 15.000819416716695,
+      "errors": 0,
+      "execs_per_s": 174.53333333333333,
+      "latency_p50_s": 3.2190556875430048,
+      "latency_p99_s": 4.845087278624996,
+      "level": 640,
+      "loop_lag_p99_s": 0.0031207814998924716,
+      "peak_fds": 4482,
+      "peak_rss_mb": 395.1,
+      "peak_threads": 648,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    }
+  },
+  "fd_limit": 1048576,
+  "label": "threaded-run2",
+  "leaks": {
+    "claims_left": 0,
+    "leases_left": 0,
+    "pool_threads_left": 0
+  },
+  "path_ok": true,
+  "pool_workers": 3856,
+  "provenance": {
+    "cpu_count": 14,
+    "dirty": false,
+    "head": "437e33c64653a14279765ea3063167e6d08528ee",
+    "platform": "darwin",
+    "python": "3.14.3",
+    "rl_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/examples/agent-sandbox-rl/agent_sandbox_rl/__init__.py",
+    "sdk_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/clients/python/agentic-sandbox-client/k8s_agent_sandbox/__init__.py",
+    "smoke": false,
+    "tree": "17091e372c79db90ce891ec739172f23b72bb439"
+  },
+  "release_s": 0.21581229101866484,
+  "run": 2,
+  "serial": {
+    "acquire_s": [
+      1.031093125231564,
+      0.026198957581073046,
+      0.03239258285611868,
+      0.040362208150327206
+    ],
+    "floor_s": 0.03239258285611868
+  },
+  "settings": {
+    "exec_levels": [
+      160,
+      640,
+      1280
+    ],
+    "exec_measure_s": 15.0,
+    "exec_warmup_s": 3.0,
+    "images": 40,
+    "per_image": 4,
+    "serial_claims": 4
+  },
+  "sync_claims": 160,
+  "warm": {
+    "pods_in_namespace": 160,
+    "warm_wait_s": 5.17347383312881
+  }
+}

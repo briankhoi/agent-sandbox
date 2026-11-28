@@ -1,0 +1,146 @@
+{
+  "arm": "native",
+  "async_claims": 160,
+  "async_exec_client": true,
+  "burst": {
+    "acquire_p50_s": 0.6444827294908464,
+    "acquire_s": {
+      "max": 1.2860692501999438,
+      "n": 156,
+      "p50": 0.6444827294908464,
+      "p90": 1.116774729685858,
+      "p99": 1.2379339878447353
+    },
+    "acquired": 156,
+    "claims_per_s": 121.29984444908146,
+    "cpu_ms_per_claim": 3.733878205128206,
+    "cpu_s": 0.5824850000000001,
+    "last_acquire_s": 1.2860692501999438,
+    "loop_lag_s": {
+      "max": 0.018946249745786188,
+      "n": 126,
+      "p50": 0.00048087491653859595,
+      "p90": 0.0024092919286340473,
+      "p99": 0.009685062346979975
+    },
+    "n": 156,
+    "peak_fds": 115,
+    "peak_rss_mb": 189.6,
+    "peak_threads": 4,
+    "ttfi_p50_s": 0.8709775418974459,
+    "ttfi_s": {
+      "max": 1.3992378748953342,
+      "n": 156,
+      "p50": 0.8709775418974459,
+      "p90": 1.3894984375219792,
+      "p99": 1.398984771128744
+    },
+    "wall_s": 1.3994069593027234
+  },
+  "error_samples": [],
+  "errors": 0,
+  "exec": {
+    "1280": {
+      "completed": 1226,
+      "cpu_ms_per_exec": 2.5494029363784674,
+      "cpu_s": 3.1255680000000012,
+      "cpu_util": 0.20837616629601569,
+      "cpu_window_s": 14.999642500188202,
+      "errors": 0,
+      "execs_per_s": 81.73333333333333,
+      "latency_p50_s": 7.125712166540325,
+      "latency_p99_s": 14.66060457273852,
+      "level": 1280,
+      "loop_lag_p99_s": 0.010557790249586058,
+      "peak_fds": 1474,
+      "peak_rss_mb": 427.0,
+      "peak_threads": 4,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "160": {
+      "completed": 2700,
+      "cpu_ms_per_exec": 1.8909359259259255,
+      "cpu_s": 5.1055269999999995,
+      "cpu_util": 0.3403864456748445,
+      "cpu_window_s": 14.999207708984613,
+      "errors": 0,
+      "execs_per_s": 180.0,
+      "latency_p50_s": 0.7850182084366679,
+      "latency_p99_s": 2.7601819204911604,
+      "level": 160,
+      "loop_lag_p99_s": 0.007436966355890029,
+      "peak_fds": 247,
+      "peak_rss_mb": 253.8,
+      "peak_threads": 4,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "640": {
+      "completed": 2163,
+      "cpu_ms_per_exec": 2.225356911696717,
+      "cpu_s": 4.813446999999998,
+      "cpu_util": 0.3209232254165758,
+      "cpu_window_s": 14.998749291989952,
+      "errors": 0,
+      "execs_per_s": 144.2,
+      "latency_p50_s": 3.920683625154197,
+      "latency_p99_s": 5.847888370556758,
+      "level": 640,
+      "loop_lag_p99_s": 0.006319917673245072,
+      "peak_fds": 725,
+      "peak_rss_mb": 399.5,
+      "peak_threads": 4,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    }
+  },
+  "fd_limit": 1048576,
+  "label": "native-run3",
+  "leaks": {
+    "claims_left": 0,
+    "leases_left": 0,
+    "pool_threads_left": 0
+  },
+  "path_ok": true,
+  "pool_workers": 3856,
+  "provenance": {
+    "cpu_count": 14,
+    "dirty": false,
+    "head": "437e33c64653a14279765ea3063167e6d08528ee",
+    "platform": "darwin",
+    "python": "3.14.3",
+    "rl_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/examples/agent-sandbox-rl/agent_sandbox_rl/__init__.py",
+    "sdk_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/clients/python/agentic-sandbox-client/k8s_agent_sandbox/__init__.py",
+    "smoke": false,
+    "tree": "17091e372c79db90ce891ec739172f23b72bb439"
+  },
+  "release_s": 0.12087720911949873,
+  "run": 3,
+  "serial": {
+    "acquire_s": [
+      0.11073433281853795,
+      0.04017850011587143,
+      0.035074000246822834,
+      0.03443141607567668
+    ],
+    "floor_s": 0.035074000246822834
+  },
+  "settings": {
+    "exec_levels": [
+      160,
+      640,
+      1280
+    ],
+    "exec_measure_s": 15.0,
+    "exec_warmup_s": 3.0,
+    "images": 40,
+    "per_image": 4,
+    "serial_claims": 4
+  },
+  "sync_claims": 0,
+  "warm": {
+    "pods_in_namespace": 160,
+    "warm_wait_s": 5.163002333138138
+  }
+}

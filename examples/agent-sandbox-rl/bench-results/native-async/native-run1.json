@@ -1,0 +1,146 @@
+{
+  "arm": "native",
+  "async_claims": 160,
+  "async_exec_client": true,
+  "burst": {
+    "acquire_p50_s": 0.8484074582811445,
+    "acquire_s": {
+      "max": 1.6430632919073105,
+      "n": 156,
+      "p50": 0.8484074582811445,
+      "p90": 1.4020108331460506,
+      "p99": 1.6418608830077575
+    },
+    "acquired": 156,
+    "claims_per_s": 94.944607896943,
+    "cpu_ms_per_claim": 3.650685897435897,
+    "cpu_s": 0.569507,
+    "last_acquire_s": 1.6430632919073105,
+    "loop_lag_s": {
+      "max": 0.02269720822572708,
+      "n": 157,
+      "p50": 0.0005204582214355467,
+      "p90": 0.0017808749899268152,
+      "p99": 0.007401521839201446
+    },
+    "n": 156,
+    "peak_fds": 118,
+    "peak_rss_mb": 191.6,
+    "peak_threads": 4,
+    "ttfi_p50_s": 1.2105986452661455,
+    "ttfi_s": {
+      "max": 1.7378568327985704,
+      "n": 156,
+      "p50": 1.2105986452661455,
+      "p90": 1.674472478684038,
+      "p99": 1.7368539372459053
+    },
+    "wall_s": 1.7381151248700917
+  },
+  "error_samples": [],
+  "errors": 0,
+  "exec": {
+    "1280": {
+      "completed": 1768,
+      "cpu_ms_per_exec": 1.9769671945701361,
+      "cpu_s": 3.4952780000000008,
+      "cpu_util": 0.23301917866664237,
+      "cpu_window_s": 14.99995845835656,
+      "errors": 0,
+      "execs_per_s": 117.86666666666666,
+      "latency_p50_s": 8.286345458589494,
+      "latency_p99_s": 14.519905633879823,
+      "level": 1280,
+      "loop_lag_p99_s": 0.019612057521007815,
+      "peak_fds": 1566,
+      "peak_rss_mb": 411.5,
+      "peak_threads": 4,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "160": {
+      "completed": 3047,
+      "cpu_ms_per_exec": 1.862158516573679,
+      "cpu_s": 5.673996999999999,
+      "cpu_util": 0.37827296560129675,
+      "cpu_window_s": 14.999742291867733,
+      "errors": 0,
+      "execs_per_s": 203.13333333333333,
+      "latency_p50_s": 0.7606965000741184,
+      "latency_p99_s": 1.5755799879226833,
+      "level": 160,
+      "loop_lag_p99_s": 0.006324055190198123,
+      "peak_fds": 239,
+      "peak_rss_mb": 198.7,
+      "peak_threads": 4,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "640": {
+      "completed": 2486,
+      "cpu_ms_per_exec": 1.9330595333869671,
+      "cpu_s": 4.805586,
+      "cpu_util": 0.320484188432327,
+      "cpu_window_s": 14.994767833966762,
+      "errors": 0,
+      "execs_per_s": 165.73333333333332,
+      "latency_p50_s": 3.163883188040927,
+      "latency_p99_s": 8.419895723462105,
+      "level": 640,
+      "loop_lag_p99_s": 0.010897907717153432,
+      "peak_fds": 747,
+      "peak_rss_mb": 428.9,
+      "peak_threads": 4,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    }
+  },
+  "fd_limit": 1048576,
+  "label": "native-run1",
+  "leaks": {
+    "claims_left": 0,
+    "leases_left": 0,
+    "pool_threads_left": 0
+  },
+  "path_ok": true,
+  "pool_workers": 3856,
+  "provenance": {
+    "cpu_count": 14,
+    "dirty": false,
+    "head": "437e33c64653a14279765ea3063167e6d08528ee",
+    "platform": "darwin",
+    "python": "3.14.3",
+    "rl_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/examples/agent-sandbox-rl/agent_sandbox_rl/__init__.py",
+    "sdk_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/clients/python/agentic-sandbox-client/k8s_agent_sandbox/__init__.py",
+    "smoke": false,
+    "tree": "17091e372c79db90ce891ec739172f23b72bb439"
+  },
+  "release_s": 0.08736312482506037,
+  "run": 1,
+  "serial": {
+    "acquire_s": [
+      0.10027254233136773,
+      0.03924537496641278,
+      0.03490662528201938,
+      0.032278249971568584
+    ],
+    "floor_s": 0.03490662528201938
+  },
+  "settings": {
+    "exec_levels": [
+      160,
+      640,
+      1280
+    ],
+    "exec_measure_s": 15.0,
+    "exec_warmup_s": 3.0,
+    "images": 40,
+    "per_image": 4,
+    "serial_claims": 4
+  },
+  "sync_claims": 0,
+  "warm": {
+    "pods_in_namespace": 160,
+    "warm_wait_s": 5.098087708000094
+  }
+}

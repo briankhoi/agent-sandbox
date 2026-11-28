@@ -1,0 +1,146 @@
+{
+  "arm": "threaded",
+  "async_claims": 0,
+  "async_exec_client": false,
+  "burst": {
+    "acquire_p50_s": 0.8182305409573019,
+    "acquire_s": {
+      "max": 1.4227210409007967,
+      "n": 156,
+      "p50": 0.8182305409573019,
+      "p90": 1.3074608745519072,
+      "p99": 1.3988331035012378
+    },
+    "acquired": 156,
+    "claims_per_s": 109.64904258478423,
+    "cpu_ms_per_claim": 6.593826923076922,
+    "cpu_s": 1.028637,
+    "last_acquire_s": 1.4227210409007967,
+    "loop_lag_s": {
+      "max": 0.06885870896279812,
+      "n": 148,
+      "p50": 0.0007280414085835216,
+      "p90": 0.001315266229212284,
+      "p99": 0.013332912651821993
+    },
+    "n": 156,
+    "peak_fds": 231,
+    "peak_rss_mb": 172.2,
+    "peak_threads": 162,
+    "ttfi_p50_s": 1.3913336037658155,
+    "ttfi_s": {
+      "max": 1.6764266658574343,
+      "n": 156,
+      "p50": 1.3913336037658155,
+      "p90": 1.6396378953941166,
+      "p99": 1.6746143309632315
+    },
+    "wall_s": 1.676513290964067
+  },
+  "error_samples": [],
+  "errors": 0,
+  "exec": {
+    "1280": {
+      "completed": 1432,
+      "cpu_ms_per_exec": 4.121850558659218,
+      "cpu_s": 5.90249,
+      "cpu_util": 0.39350110847203673,
+      "cpu_window_s": 14.999932332895696,
+      "errors": 0,
+      "execs_per_s": 95.46666666666667,
+      "latency_p50_s": 6.846303208498284,
+      "latency_p99_s": 14.665313429064119,
+      "level": 1280,
+      "loop_lag_p99_s": 0.002638281001709441,
+      "peak_fds": 4532,
+      "peak_rss_mb": 373.4,
+      "peak_threads": 1288,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "160": {
+      "completed": 2934,
+      "cpu_ms_per_exec": 3.8186090661213363,
+      "cpu_s": 11.203799,
+      "cpu_util": 0.7469232612800468,
+      "cpu_window_s": 14.999933166895062,
+      "errors": 0,
+      "execs_per_s": 195.6,
+      "latency_p50_s": 0.7798379380255938,
+      "latency_p99_s": 1.82366368255578,
+      "level": 160,
+      "loop_lag_p99_s": 0.0035611250530928366,
+      "peak_fds": 1724,
+      "peak_rss_mb": 268.5,
+      "peak_threads": 168,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    },
+    "640": {
+      "completed": 1791,
+      "cpu_ms_per_exec": 3.8725745393634834,
+      "cpu_s": 6.935780999999999,
+      "cpu_util": 0.4623962637285592,
+      "cpu_window_s": 14.999647583812475,
+      "errors": 0,
+      "execs_per_s": 119.4,
+      "latency_p50_s": 4.416907750070095,
+      "latency_p99_s": 6.65068557485938,
+      "level": 640,
+      "loop_lag_p99_s": 0.0025553150940686334,
+      "peak_fds": 3966,
+      "peak_rss_mb": 290.2,
+      "peak_threads": 648,
+      "sandboxes": 160,
+      "stuck_workers": 0
+    }
+  },
+  "fd_limit": 1048576,
+  "label": "threaded-run3",
+  "leaks": {
+    "claims_left": 0,
+    "leases_left": 0,
+    "pool_threads_left": 0
+  },
+  "path_ok": true,
+  "pool_workers": 3856,
+  "provenance": {
+    "cpu_count": 14,
+    "dirty": false,
+    "head": "437e33c64653a14279765ea3063167e6d08528ee",
+    "platform": "darwin",
+    "python": "3.14.3",
+    "rl_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/examples/agent-sandbox-rl/agent_sandbox_rl/__init__.py",
+    "sdk_file": "/Users/brian/Desktop/comp_sci/google/agent-sandbox/.claude/worktrees/native-async-bench/clients/python/agentic-sandbox-client/k8s_agent_sandbox/__init__.py",
+    "smoke": false,
+    "tree": "17091e372c79db90ce891ec739172f23b72bb439"
+  },
+  "release_s": 0.1317599592730403,
+  "run": 3,
+  "serial": {
+    "acquire_s": [
+      0.05521279200911522,
+      0.036899416241794825,
+      0.031460416968911886,
+      0.04311929224058986
+    ],
+    "floor_s": 0.036899416241794825
+  },
+  "settings": {
+    "exec_levels": [
+      160,
+      640,
+      1280
+    ],
+    "exec_measure_s": 15.0,
+    "exec_warmup_s": 3.0,
+    "images": 40,
+    "per_image": 4,
+    "serial_claims": 4
+  },
+  "sync_claims": 160,
+  "warm": {
+    "pods_in_namespace": 160,
+    "warm_wait_s": 6.327491750009358
+  }
+}
