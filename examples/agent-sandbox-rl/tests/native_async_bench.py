@@ -336,11 +336,20 @@ def cpu_seconds() -> float:
 
 def raise_fd_limit() -> int:
     """1,280 concurrent execs hold at least as many sockets, past macOS's default
-    soft limit of 256 open files."""
+    soft limit of 256 open files. macOS rejects a soft limit above its per-process
+    cap (kern.maxfilesperproc) even when the hard limit is unlimited, so try
+    smaller values until one is accepted."""
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    want = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
-    if soft < want:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    for want in (65536, 32768, 16384, 10240, 8192, 4096):
+        if soft >= want:
+            break
+        if hard != resource.RLIM_INFINITY and want > hard:
+            continue
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+            break
+        except (ValueError, OSError):
+            continue
     return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
 
 
@@ -616,6 +625,9 @@ async def exec_level(handles, level: int, run, sampler: Sampler, lags: list[floa
                 if t >= t_measure:
                     level_errors += 1
                     errors.append(f"exec@{level} {type(e).__name__}: {e}"[:300])
+                # A failure that returns without suspending would otherwise spin
+                # and starve the loop for the rest of the level.
+                await asyncio.sleep(0.05)
                 continue
             if t >= t_measure:
                 lat.append(time.monotonic() - t)

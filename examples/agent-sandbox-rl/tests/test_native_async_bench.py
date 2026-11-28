@@ -87,3 +87,18 @@ async def test_threaded_arm_acquires_through_the_sync_batch(make_cluster):
   await af.teardown()
   af.close()
   assert len(handles) == 2
+
+
+def test_raise_fd_limit_falls_back_when_the_os_rejects_a_value(monkeypatch):
+  """macOS refuses a soft limit above kern.maxfilesperproc, so the first tries fail."""
+  calls = []
+
+  def fake_set(_which, limits):
+    calls.append(limits[0])
+    if limits[0] > 10240:
+      raise ValueError("current limit exceeds maximum limit")
+
+  monkeypatch.setattr(nb.resource, "getrlimit", lambda _w: (256, nb.resource.RLIM_INFINITY))
+  monkeypatch.setattr(nb.resource, "setrlimit", fake_set)
+  nb.raise_fd_limit()
+  assert calls == [65536, 32768, 16384, 10240]
