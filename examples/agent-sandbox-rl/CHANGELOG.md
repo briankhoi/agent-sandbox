@@ -8,32 +8,52 @@ All notable changes to `agent-sandbox-rl`. Format loosely follows
 ### Added (batch claim mode)
 - **`FleetConfig.claim_mode="batch"` and `BatchClaimConfig` claim through one `SandboxBatch` per cluster.**
   `claim_mode` defaults to `"per_claim"`, leaving existing `create_sandbox` behavior
-  unchanged (`constants.CLAIM_MODES`). In `"batch"` mode each fleet lazily opens one
-  `SandboxBatch` per cluster on that cluster's first `acquire()` and claims members with
-  `SandboxBatch.acquire` (`run()`, recycling, and `AsyncSandboxFleet` share this path),
+  unchanged (`constants.CLAIM_MODES`). In `"batch"` mode each fleet pre-opens one
+  `SandboxBatch` per cluster during `setup()` (and the first window of
+  `warm_images(wait=True)`) with warmed pools as `size=0` groups (prechecked
+  concurrently up to `max_in_flight`, falling back to lazy open on unplanned pools)
+  and claims members with `SandboxBatch.acquire` (`run()`, recycling, and
+  `AsyncSandboxFleet` share this path),
   forwarding `snapshot_uid` and `pod_annotations` and bounding readiness by
   `claim_timeout` (or `ready_timeout` when unset). Readiness comes from one shared watch
   per cluster, and `acquire()` builds `SandboxHandle` from the watched `Member` and
   `batch.connect(member)` without per-claim `Sandbox` or `Pod` `GET`s (`snapshot_uid`
-  still reads the `Pod` to check `PodRestored`). Failed or timed-out batch acquires raise
-  `BatchError` (`FleetConfig.fail_fast` applies only to `"per_claim"` mode), and the
-  driver needs `coordination.k8s.io` `leases` RBAC permissions from the SDK's batch RBAC
-  (`preflight()` checks `leases` create access (dry-run) in `"batch"` mode).
-  `BatchClaimConfig` validates and configures `work_budget` (default `3600`),
-  `lease_duration` (default `300`, longer than the SDK's `60` because losing a `Lease`
-  stops the batch), `create_rps` (`None`), and `max_in_flight` (`None`).
-- **Batch handles track liveness, fallback release, and fleet teardown across batch restarts.**
-  Batch `acquire()` skips the initial `record_pod_identity()` pod status `GET`, and
-  `handle.is_alive()` checks a healthy batch's watch for claim loss and pod replacement
-  before reading pod status unless `handle.record_pod_identity()` (for in-place container
-  restart baselines) or `refresh()` has run. `release()` calls `batch.release_member`
-  and falls back to deleting the claim directly if `release_member` raises `BatchError`
-  after the batch stops or releases. Once `batch.err()` reports an error, the next
-  `acquire()` opens a fresh batch. `teardown()` releases every batch the fleet opened
-  (cleaning up remaining claims and batch `Lease`s even if a handle release fails), and
+  still reads the `Pod` to check `PodRestored`). When `FleetConfig.fail_fast` is enabled,
+  one background `BatchWatchdog` per active batch tracks active in-flight claims via
+  `_acquire_waiters` and `batch.get_member()` (reading cold-pod `Pod/status` directly by
+  `sandbox_name` before falling back to `Sandbox` `POD_NAME_ANNOTATION`) and fails broken images or configs early
+  via `batch.release_member` with `SandboxStartError`; other failed or timed-out batch
+  acquires raise `BatchError`. The driver needs `coordination.k8s.io` `leases` RBAC
+  permissions from the SDK's batch RBAC (`preflight()` checks `leases` create access
+  (dry-run) in `"batch"` mode). `BatchClaimConfig` validates and configures `work_budget`
+  (default `3600`), `lease_duration` (default `300`, longer than the SDK's `60` because
+  losing a `Lease` stops the batch), `create_rps` (`None`), and `max_in_flight` (`None`),
+  auto-sizing each cluster's `urllib3` connection pool for `max_concurrent` and
+  `max_in_flight` and raising `AsyncSandboxFleet`'s executor ceiling to `4096`.
+- **Batch handles track liveness, parallel batch acquire/release, fallback release, and fleet teardown across batch restarts.**
+  `acquire_batch()` and `release_all()` dispatch acquires, rollbacks, and releases in
+  parallel (`FakeFleet` mirrors `acquire_batch` rollback and `claim_expires_at`, and
+  cancelling `AsyncSandboxFleet.acquire` reclaims in-flight
+  worker handles). Batch `acquire()` skips the initial `record_pod_identity()` pod
+  status `GET`, skips repeat `ensure_template` / `ensure_warmpool` RPCs on cached
+  on-demand warm pools, and uses each cluster's shared `CoreV1Api` for REST pod status
+  reads (`handle.is_alive()` checks a healthy batch's watch for claim loss and pod
+  replacement in `O(1)` via `batch.get_member()` before reading pod status unless
+  `handle.record_pod_identity()` or `refresh()` has run, `refresh()` reconnects closed or
+  re-addressed batch `Sandbox` handles, and `is_alive()` surfaces a `work_budget` hint
+  with `SandboxLostError(expired=True)` when a claim is lost after `claim_expires_at`).
+  `release()` deletes any snapshot triggers created on the handle, calls
+  `batch.release_member`, falls back to a bounded direct claim delete if `release_member`
+  raises `BatchError` after the batch stops or releases, and always closes the handle's
+  `Sandbox` connection; `release_all()` deletes active batch claims per cluster via
+  `batch.release_members()` (`deletecollection`, keeping the batch `Lease` and watch
+  open across bursts), and `teardown()` skips redundant per-member `DELETE`s on healthy
+  batches in favor of `batch.release()`. Once `batch.err()` reports an error, the next `acquire()` opens a
+  fresh batch. `teardown()` releases every batch the fleet opened (sweeping remaining
+  claims, warm pools, templates, and batch `Lease`s even if a handle release fails), and
   `setup()` reopens batch claiming. With the SDK's batch reaper deployed, the reaper
-  deletes a crashed driver's claims once its `Lease` expires (`reap(run_id=...)` deletes
-  a run's claims and leaves its batch `Lease`s behind).
+  deletes a crashed driver's claims once its `Lease` expires; `reap(run_id=...)` sweeps
+  both the run's claims and its batch `Lease`s when `Lease` RBAC is present.
 - **`SandboxHandle.claim_expires_at` rotates recycled batch claims before `shutdownTime`.**
   Batch claims fix `shutdownTime` at creation (`FleetConfig.effective_claim_timeout() +
   work_budget + 600` seconds), and `SandboxHandle.claim_expires_at` records that
