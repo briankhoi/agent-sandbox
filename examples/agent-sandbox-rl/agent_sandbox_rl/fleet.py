@@ -44,7 +44,7 @@ from k8s_agent_sandbox.utils import select_pod_ip
 from kubernetes import client
 
 from . import constants, sizing
-from .batch_claims import BatchClaim, BatchClaims
+from .batch_claims import BatchClaim, BatchClaims, extract_batch_claim_name
 from .cluster import Cluster, ClusterRegistry
 from .config import ClusterConfig, FleetConfig, run_namespace
 from .exceptions import (
@@ -230,7 +230,8 @@ class SandboxFleet:
     self._batch_claims = (
         BatchClaims(self.config.batch_claims,
                     ready_timeout=self.config.effective_claim_timeout(),
-                    labels=self.config.labels)
+                    labels=self.config.labels,
+                    fail_fast=self.config.fail_fast)
         if self.config.claim_mode == "batch" else None)
     if self.config.observability.enable_tracing:
       self._enable_sdk_tracing()
@@ -1550,6 +1551,11 @@ class SandboxFleet:
         if batch_claims is not None:
           claim = batch_claims.acquire(
               cluster, pool, pod_annotations=annotations or None)
+          v = batch_claims.pop_verdict(cluster.name, claim.member.claim_name)
+          if v is not None:
+            raise SandboxStartError(
+                v.reason, v.message, claim_name=claim.member.claim_name,
+                pod_name=v.pod_name, image=task.image)
           # The batch's watch already reported the member's Sandbox and pod IP,
           # so no GETs here. The pod is named after its Sandbox, and connect()
           # gives the snapshot operations their Sandbox without a request.
@@ -1636,6 +1642,20 @@ class SandboxFleet:
         cluster.release_replicas(1)
         with self._lock:
           self._ondemand.discard(key)
+      if batch_claims is not None:
+        if isinstance(exc, SandboxStartError):
+          self._obs.claim(cluster.name, "start_failed")
+          raise
+        failed_claim = extract_batch_claim_name(exc)
+        b_verdict = (
+            batch_claims.pop_verdict(cluster.name, failed_claim)
+            if failed_claim is not None else None
+        )
+        if failed_claim is not None and b_verdict is not None:
+          self._obs.claim(cluster.name, "start_failed")
+          raise SandboxStartError(
+              b_verdict.reason, b_verdict.message, claim_name=failed_claim,
+              pod_name=b_verdict.pod_name, image=task.image) from exc
       if batch_claims is None and verdict is not None:
         # The watchdog deleted the claim, which is what ended the SDK wait; the
         # error the caller needs is the pod's, not "claim was deleted".
@@ -1941,6 +1961,7 @@ class SandboxFleet:
     """What of this run is in the namespace right now, by kind."""
     return {
         "claims": len(c.resources.list_claims(label_selector=self.run_selector())),
+        "leases": len(c.resources.list_leases(label_selector=self.run_selector())),
         "warmpools": len(c.resources.list_warmpools(label_selector=self.run_selector())),
         "templates": len(c.resources.list_templates(label_selector=self.run_selector())),
         "pods": int(c.resources.count_pods(label_selector=self.pod_run_selector())),
@@ -2031,7 +2052,7 @@ class SandboxFleet:
         # the explicit `all_managed=True` sweep).
         sel = self.run_selector()
         if self._shared_run_id:
-          claims, pools, tmpls = [], [], []
+          claims, leases, pools, tmpls = [], [], [], []
         else:
           logger.info("teardown: sweeping run %s on cluster %s (%s)",
                       self.run_id, c.name, sel)
@@ -2039,11 +2060,12 @@ class SandboxFleet:
           # their adopted sandbox alive even after the pool is gone).
           try:
             claims = c.resources.list_claims(label_selector=sel)
+            leases = c.resources.list_leases(label_selector=sel)
             pools = c.resources.list_warmpools(label_selector=sel)
             tmpls = c.resources.list_templates(label_selector=sel)
           except Exception as exc:
             logger.exception("Failed to list resources on cluster %s during teardown: %s", c.name, exc)
-            claims, pools, tmpls = [], [], []
+            claims, leases, pools, tmpls = [], [], [], []
         # Adopted pools/templates are swept out of the delete set explicitly. They
         # normally don't carry our managed label at all, but they can — adopting a
         # pool an earlier run of this SDK left behind is a legitimate use — and
@@ -2058,18 +2080,19 @@ class SandboxFleet:
                         len(kept_p), len(kept_t), c.name)
           pools = [p for p in pools if (c.name, p) not in self._adopted_pools]
           tmpls = [t for t in tmpls if (c.name, t) not in self._adopted_templates]
-        total_items = len(claims) + len(pools) + len(tmpls)
+        total_items = len(claims) + len(leases) + len(pools) + len(tmpls)
         if total_items > 0:
           workers = max(1, min(total_items, self.config.max_concurrent))
           with ThreadPoolExecutor(max_workers=workers) as ex:
-            # Phase 1: Sweep stray claims first so adopted sandboxes aren't leaked.
-            if claims:
+            # Sweep stray claims and batch Leases before pools so adopted sandboxes aren't leaked.
+            if claims or leases:
               claim_futs = [ex.submit(c.resources.delete_claim, claim) for claim in claims]
+              claim_futs.extend(ex.submit(c.resources.delete_lease, lease) for lease in leases)
               for f in as_completed(claim_futs):
                 try:
                   f.result()
                 except Exception as exc:
-                  logger.exception("Failed to delete claim during teardown: %s", exc)
+                  logger.exception("Failed to delete claim/lease during teardown: %s", exc)
             # Phase 2: Delete pools and templates concurrently.
             rest_futs = [ex.submit(c.resources.delete_warmpool, pool) for pool in pools]
             rest_futs.extend(ex.submit(c.resources.delete_template, tmpl) for tmpl in tmpls)
