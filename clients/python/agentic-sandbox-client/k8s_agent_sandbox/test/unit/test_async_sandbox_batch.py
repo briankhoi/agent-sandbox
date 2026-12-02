@@ -6612,6 +6612,156 @@ class TestAsyncReleaseAllMembers(BaseClaimBatchTest):
         helper.delete_sandbox_claim.assert_not_called()
         self.assertEqual(batch._state._pending_deletes, {})
 
+    async def test_multi_pool_refresh_warm_credit_coalesces_into_single_list_on_real_async_helper(self):
+        from k8s_agent_sandbox.async_k8s_helper import AsyncK8sHelper
+
+        batch = await self.claim(
+            [BatchGroup(warmpool="pool-a", size=0), BatchGroup(warmpool="pool-b", size=0)],
+            max_in_flight=4,
+        )
+        real_helper = AsyncK8sHelper(api_client=MagicMock())
+        batch._client.k8s_helper = real_helper
+        while batch._warm_credit.take("pool-a"):
+            pass
+        while batch._warm_credit.take("pool-b"):
+            pass
+        batch._warm_credit._read_at["pool-a"] = -100.0
+        batch._warm_credit._read_at["pool-b"] = -100.0
+
+        with patch.object(
+            AsyncK8sHelper,
+            "list_sandbox_warmpools_ready",
+            new=AsyncMock(return_value={"pool-a": 6, "pool-b": 5}),
+        ) as m_list, patch.object(
+            AsyncK8sHelper, "get_sandbox_warmpool", new=AsyncMock()
+        ) as m_get:
+            await asyncio.gather(
+                batch._refresh_warm_credit("pool-a", time.monotonic() + 10.0, 0),
+                batch._refresh_warm_credit("pool-b", time.monotonic() + 10.0, 0),
+            )
+            self.assertEqual(m_list.await_count, 1)
+            m_get.assert_not_awaited()
+            self.assertTrue(batch._warm_credit.take("pool-a"))
+            self.assertTrue(batch._warm_credit.take("pool-b"))
+
+    async def test_precheck_pools_fences_against_concurrent_release_group(self):
+        helper = self.cluster.helper
+        batch = await self.claim([BatchGroup(warmpool="pool-a", size=0)], max_in_flight=4)
+        entered = asyncio.Event()
+        gate = asyncio.Event()
+
+        async def slow_get(name, namespace, _request_timeout=None):
+            if name == "pool-b":
+                entered.set()
+                await gate.wait()
+            return {
+                "spec": {"sandboxTemplateRef": {"name": "tmpl-a"}},
+                "status": {"readyReplicas": 5},
+            }
+
+        async def ok_tmpl(name, namespace, _request_timeout=None):
+            return {"metadata": {"name": name}}
+
+        helper.get_sandbox_warmpool.side_effect = slow_get
+        helper.get_sandbox_template.side_effect = ok_tmpl
+        batch._state._declared_pools.add("pool-b")
+        precheck_task = asyncio.create_task(batch.precheck_pools(["pool-b"], 5.0))
+        await asyncio.wait_for(entered.wait(), 5)
+        await batch.release_group("pool-b")
+        gate.set()
+        await asyncio.wait_for(precheck_task, 5)
+        self.assertNotIn("pool-b", batch._checked_pools)
+        self.assertFalse(batch._warm_credit.take("pool-b"))
+
+    async def test_precheck_and_seed_pools_respect_permits_inflight_and_rewarm(self):
+        batch = await self.claim([BatchGroup(warmpool="pool-a", size=0)], max_in_flight=1)
+        await batch._stop_background_tasks()
+        real_helper = AsyncK8sHelper(api_client=MagicMock())
+        await real_helper._ensure_initialized()
+        batch._client.k8s_helper = real_helper
+
+        active_lists = 0
+        max_active_lists = 0
+
+        async def tracked_wp_list(namespace, _request_timeout=None, *, deadline=None):
+            nonlocal active_lists, max_active_lists
+            self.assertIsNotNone(deadline)
+            active_lists += 1
+            max_active_lists = max(max_active_lists, active_lists)
+            await asyncio.sleep(0.02)
+            active_lists -= 1
+            return {f"pool-{i}": (2, "tmpl-a") for i in range(4)}
+
+        async def tracked_tp_list(namespace, _request_timeout=None, *, deadline=None):
+            nonlocal active_lists, max_active_lists
+            self.assertIsNotNone(deadline)
+            active_lists += 1
+            max_active_lists = max(max_active_lists, active_lists)
+            await asyncio.sleep(0.02)
+            active_lists -= 1
+            return {"tmpl-a"}
+
+        with patch.object(AsyncK8sHelper, "list_sandbox_warmpool_summaries", side_effect=tracked_wp_list), \
+             patch.object(AsyncK8sHelper, "list_sandbox_template_names", side_effect=tracked_tp_list):
+            await batch.precheck_pools([f"pool-{i}" for i in range(4)], 5.0)
+        self.assertEqual(max_active_lists, 1)
+        self.assertTrue(batch._warm_credit.take("pool-0"))
+        self.assertTrue(batch._warm_credit.take("pool-0"))
+        self.assertFalse(batch._warm_credit.take("pool-0"))
+
+        # Re-seeding an already-checked idle pool replenishes its credit for Epoch 2+.
+        await batch.seed_checked_pools({"pool-0": 3})
+        self.assertTrue(batch._warm_credit.take("pool-0"))
+
+        # In-flight precheck failure is awaited and surfaced by concurrent precheck_pools.
+        inflight_fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        inflight_fut.add_done_callback(lambda done: done.cancelled() or done.exception())
+        inflight_fut.set_exception(SandboxWarmPoolNotFoundError("missing pool-z"))
+        batch._prechecks["pool-z"] = inflight_fut
+        with self.assertRaises(SandboxWarmPoolNotFoundError):
+            await batch.precheck_pools(["pool-z"], 5.0)
+
+        # 403 Forbidden on bulk LIST falls back cleanly to per-pool GET (sandbox-batch-driver RBAC).
+        with patch.object(
+            AsyncK8sHelper,
+            "list_sandbox_warmpool_summaries",
+            side_effect=k8s_client.ApiException(status=403, reason="Forbidden"),
+        ), patch.object(
+            AsyncK8sHelper,
+            "get_sandbox_warmpool",
+            new=AsyncMock(return_value={"spec": {"sandboxTemplateRef": {"name": "tmpl-a"}}, "status": {"readyReplicas": 4}}),
+        ) as m_get_wp, patch.object(
+            AsyncK8sHelper,
+            "get_sandbox_template",
+            new=AsyncMock(return_value={"metadata": {"name": "tmpl-a"}}),
+        ):
+            await batch.precheck_pools([f"pool-rbac-{i}" for i in range(4)], 5.0)
+        self.assertTrue(real_helper._bulk_ext_list_forbidden)
+        self.assertEqual(m_get_wp.await_count, 4)
+        self.assertTrue(batch._warm_credit.take("pool-rbac-0"))
+
+        # seed_checked_pools rejects bool / non-int counts atomically without mutating state.
+        with self.assertRaises(ValueError):
+            await batch.seed_checked_pools({"pool-good": 2, "pool-bad": True})  # type: ignore[dict-item]
+        self.assertNotIn("pool-good", batch._checked_pools)
+
+        # CancelledError / non-403 error in concurrent bulk LIST propagates even if sibling returned 403.
+        real_helper._bulk_ext_list_forbidden = False
+        real_helper.custom_objects_api = k8s_client.CustomObjectsApi(MagicMock())
+        batch._in_flight = asyncio.Semaphore(4)
+        batch._max_in_flight = 4
+        with patch.object(
+            AsyncK8sHelper,
+            "list_sandbox_warmpool_summaries",
+            side_effect=k8s_client.ApiException(status=403, reason="Forbidden"),
+        ), patch.object(
+            AsyncK8sHelper,
+            "list_sandbox_template_names",
+            side_effect=asyncio.CancelledError(),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await batch.precheck_pools([f"pool-cancel-{i}" for i in range(4)], 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()
