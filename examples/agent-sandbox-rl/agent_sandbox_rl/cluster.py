@@ -26,7 +26,9 @@ import asyncio
 import contextlib
 import copy
 import inspect
+import os
 import threading
+import urllib.request
 from collections import OrderedDict
 from urllib.parse import urlencode
 
@@ -35,6 +37,38 @@ from kubernetes import config as k8s_config
 
 from .config import ClusterConfig, TemplateSpec
 from .resources import Resources
+
+# aiohttp gives a new connection 30 s to be established. A burst opens one
+# connection per exec, and the rare one whose handshake is lost would hold its
+# task for the full 30 s and then fail it, so give up sooner and connect again.
+EXEC_CONNECT_TIMEOUT_SECONDS = 10.0
+EXEC_CONNECT_ATTEMPTS = 3
+
+
+def _env_configures_proxy_or_netrc() -> bool:
+  """Whether this process has a proxy or netrc that aiohttp's ``trust_env`` would apply."""
+  try:
+    if urllib.request.getproxies():
+      return True
+  except Exception:  # noqa: BLE001 - when unsure, keep aiohttp's default behaviour
+    return True
+  if os.environ.get("NETRC"):
+    return True
+  home = os.path.expanduser("~")
+  return any(os.path.isfile(os.path.join(home, n)) for n in (".netrc", "_netrc"))
+
+
+def _skip_unused_trust_env(session) -> None:
+  """Stop ``session`` consulting proxy env vars and netrc on every request when neither exists.
+
+  With ``trust_env`` aiohttp hands the netrc lookup and the proxy lookup of each request to the
+  loop's thread pool, which costs two thread hops per claim create, delete and exec.
+
+  The environment is read once, when the client is built: a proxy variable or netrc file added
+  later is not picked up until the client is rebuilt.
+  """
+  if getattr(session, "_trust_env", False) is True and not _env_configures_proxy_or_netrc():
+    session._trust_env = False
 
 
 async def build_async_api_client(cfg: ClusterConfig, *, pool_maxsize: int = 1000):
@@ -53,11 +87,9 @@ async def build_async_api_client(cfg: ClusterConfig, *, pool_maxsize: int = 1000
         client_configuration=configuration,
     )
   api = async_client.ApiClient(configuration=configuration)
-  conn = getattr(
-      getattr(getattr(api, "rest_client", None), "pool_manager", None),
-      "connector",
-      None,
-  )
+  session = getattr(getattr(api, "rest_client", None), "pool_manager", None)
+  _skip_unused_trust_env(session)
+  conn = getattr(session, "connector", None)
   ka = getattr(conn, "_keepalive_timeout", None)
   if isinstance(ka, (int, float)) and not isinstance(ka, bool) and ka < 180.0:
     conn._keepalive_timeout = 180.0
@@ -82,6 +114,9 @@ async def _build_fast_ws_core_api(
       get_websocket_url,
   )
 
+  class _ExecNotSent(Exception):
+    """An exec whose connection to the API server was never established."""
+
   class _FastWsApiClient(WsApiClient):
     def __init__(self, configuration) -> None:
       super().__init__(configuration=configuration)
@@ -95,8 +130,11 @@ async def _build_fast_ws_core_api(
       self.rest_client.pool_manager = aiohttp.ClientSession(
           connector=connector,
           connector_owner=True,
-          trust_env=True,
+          trust_env=_env_configures_proxy_or_netrc(),
           read_bufsize=65536,
+          timeout=aiohttp.ClientTimeout(
+              total=aiohttp.client.DEFAULT_TIMEOUT.total,
+              sock_connect=EXEC_CONNECT_TIMEOUT_SECONDS),
       )
       old_pm._connector_owner = False
       # Old session has made 0 requests; detach cleanly without closing connector.
@@ -148,11 +186,25 @@ async def _build_fast_ws_core_api(
         ws_kwargs["server_hostname"] = server_hostname
       if not _preload_content:
         return self.rest_client.pool_manager.ws_connect(ws_url, **ws_kwargs)
+      attempt = 0
+      while True:
+        try:
+          return await self._exec_once(ws_url, ws_kwargs)
+        except _ExecNotSent as exc:
+          # The connection was never established, so the command was not sent
+          # and running it again cannot run it twice.
+          attempt += 1
+          if attempt >= EXEC_CONNECT_ATTEMPTS:
+            raise exc.__cause__ from None
+
+    async def _exec_once(self, ws_url, ws_kwargs):
       buf = bytearray()
+      connected = False
       try:
         async with self.rest_client.pool_manager.ws_connect(
             ws_url, **ws_kwargs
         ) as ws:
+          connected = True
           async for wsmsg in ws:
             msg_type = getattr(wsmsg, "type", None)
             raw = wsmsg.data
@@ -176,6 +228,10 @@ async def _build_fast_ws_core_api(
         err = async_client.ApiException(status=exc.status, reason=exc.message)
         err.body = b""
         raise err from exc
+      except (aiohttp.ConnectionTimeoutError, aiohttp.ClientConnectorError) as exc:
+        if connected:
+          raise
+        raise _ExecNotSent() from exc
       try:
         buf.decode("utf-8")
         payload = bytes(buf)
