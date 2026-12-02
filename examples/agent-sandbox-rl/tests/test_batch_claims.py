@@ -15,10 +15,11 @@
 """Tests for FleetConfig(claim_mode="batch"): acquire/release/teardown through one
 SDK batch per cluster, against a fake batch."""
 
+import asyncio
 import threading
 import time
 import types
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from k8s_agent_sandbox import BatchError, Member, MemberState
@@ -1675,3 +1676,826 @@ def test_teardown_surfaces_failed_batch_release_and_cleans_shared_run_id_claims(
   assert [h.claim_name for h in f2.handles()] == [hs2[0].claim_name]
   hs2[0].release = SandboxHandle.release.__get__(hs2[0], SandboxHandle)
   f2.teardown()
+
+
+class _FakeAsyncBatch:
+  def __init__(self, batch_id: str, groups, **kwargs):
+    self.batch_id = batch_id
+    self.groups = list(groups)
+    self.kwargs = kwargs
+    self.namespace = kwargs.get("namespace", "default")
+    self._seq = 0
+    self._members: dict[str, Member] = {}
+    self.acquired: list[tuple[str, float | None]] = []
+    self.released_members: list[str] = []
+    self.release_members_calls = 0
+    self.released = False
+    self.error: Exception | None = None
+    self._acquire_waiters: dict[str, object] = {}
+    self._lock = asyncio.Lock()
+
+  def err(self) -> Exception | None:
+    return self.error
+
+  def get_member(self, claim_name: str) -> Member | None:
+    return self._members.get(claim_name)
+
+  async def acquire(self, warmpool: str, timeout: float | None = None, *,
+                    pod_annotations: dict[str, str] | None = None) -> Member:
+    await asyncio.sleep(0)
+    self._seq += 1
+    cname = f"{self.batch_id}-{self._seq}"
+    m = Member(
+        claim_name=cname,
+        sandbox_name=f"sb-{cname}",
+        warmpool=warmpool,
+        pod_ips=("10.2.0.5",),
+        state=MemberState.READY,
+    )
+    self._members[cname] = m
+    self.acquired.append((warmpool, timeout))
+    return m
+
+  async def connect(self, member: Member):
+    sb = MagicMock(
+        claim_name=member.claim_name,
+        sandbox_id=member.sandbox_name,
+        is_active=True,
+    )
+    sb.close_connection = AsyncMock()
+    return sb
+
+  async def release_member(self, member: Member) -> None:
+    if self.error is not None or self.released:
+      raise BatchError("stopped")
+    self._members.pop(member.claim_name, None)
+    self.released_members.append(member.claim_name)
+
+  async def release_members(self) -> None:
+    if self.error is not None or self.released:
+      raise BatchError("stopped")
+    self._members.clear()
+    self.release_members_calls += 1
+
+  async def release(self) -> None:
+    self.released = True
+    self._members.clear()
+
+
+async def test_native_async_batch_acquires_without_threads_and_bulk_releases_wave():
+  from agent_sandbox_rl.cluster import Cluster
+  from agent_sandbox_rl.config import ClusterConfig
+
+  c = Cluster(
+      ClusterConfig(name="native-c1", namespace="ns1"),
+      api_client=MagicMock(),
+      async_api_client=MagicMock(),
+  )
+  c.resources = MagicMock()
+  c.resources.labels = {}
+  c.resources.namespace = "ns1"
+  c.resources.ensure_template.return_value = "tmpl"
+  c.resources.create_warmpool.return_value = True
+  c.resources.wait_for_pool_ready.return_value = True
+  c.resources.list_claims.return_value = []
+  c.resources.list_leases.return_value = []
+  c.resources.list_warmpools.return_value = []
+  c.resources.list_templates.return_value = []
+  c.resources.count_pods.return_value = 0
+
+  async_batches: list[_FakeAsyncBatch] = []
+  fake_async_client = MagicMock()
+
+  async def _claim_batch(groups, **kwargs):
+    b = _FakeAsyncBatch(f"ab-{len(async_batches) + 1}", groups, **kwargs)
+    async_batches.append(b)
+    return b
+
+  fake_async_client.claim_batch = AsyncMock(side_effect=_claim_batch)
+  fake_async_client.close = AsyncMock()
+  c._async_sandbox_client = fake_async_client
+  c._async_loop = asyncio.get_running_loop()
+  c._async_init_lock = asyncio.Lock()
+
+  af = AsyncSandboxFleet(
+      FleetConfig(
+          claim_mode="batch",
+          max_concurrent=8,
+          fail_fast=FailFastPolicy(enabled=False),
+      ),
+      registry=ClusterRegistry([c]),
+  )
+  af.load_tasks(["img-a"] * 4 + ["img-b"] * 4)
+  af._fleet.plan()
+  await af._prepare_async_batch_clusters(af._fleet.plan_.entries)
+  assert len(async_batches) == 1
+  # Zero sync batches opened on native-async cluster.
+  assert af._fleet._batch_claims.has_live_batch("native-c1") is False
+  # Zero ThreadPoolExecutor instantiated during native async acquire + process + bulk release!
+  assert af._executor is None
+
+  seen_threads: set[int] = set()
+
+  async def _async_proc(task, handle):
+    seen_threads.add(threading.get_ident())
+    return handle.pod_ip
+
+  out = await af._process_parallel(af.tasks, _async_proc, concurrency=8)
+  assert out == ["10.2.0.5"] * 8
+  assert af._executor is None
+  assert seen_threads == {threading.get_ident()}
+  # Wave of 8 @ concurrency=8 deferred individual deletes into 1 bulk release_members()!
+  assert async_batches[0].released_members == []
+  assert async_batches[0].release_members_calls == 1
+  assert af.handles() == []
+  assert af._fleet._claims_reserved == 0
+  assert c.active_claims == 0
+
+  await af.teardown()
+  assert async_batches[0].released is True
+  await af.aclose()
+
+
+def test_batch_claim_config_rl_defaults_and_explicit_none_override():
+  cfg = BatchClaimConfig()
+  assert cfg.create_rps == 500.0
+  assert cfg.max_in_flight == 768
+  explicit_sdk = BatchClaimConfig(create_rps=None, max_in_flight=None)
+  assert explicit_sdk.create_rps is None
+  assert explicit_sdk.max_in_flight is None
+
+
+@pytest.mark.asyncio
+async def test_async_batch_handle_refresh_and_cancellation_cleanup(make_cluster):
+  from agent_sandbox_rl.cluster import Cluster
+  from agent_sandbox_rl.config import ClusterConfig
+
+  c = Cluster(
+      ClusterConfig(name="refresh-c1", namespace="ns1"),
+      api_client=MagicMock(),
+      async_api_client=MagicMock(),
+  )
+  c.resources = MagicMock()
+  c.resources.labels = {}
+  c.resources.namespace = "ns1"
+  c.resources.list_claims.return_value = []
+  c.resources.list_leases.return_value = []
+  c.resources.list_warmpools.return_value = []
+  c.resources.list_templates.return_value = []
+  c.resources.count_pods.return_value = 0
+
+  sync_sb = MagicMock()
+  sync_sb.get_pod_name.return_value = "pod-resumed-1"
+  sync_sb.get_pod_ip.return_value = "10.9.0.2"
+  sync_sb.is_active = True
+  c._sandbox_client = MagicMock()
+  c._sandbox_client.get_sandbox.return_value = sync_sb
+
+  connect_gate = asyncio.Event()
+  connect_entered = asyncio.Event()
+  released_claims: list[str] = []
+
+  class _CancelOrRefreshBatch:
+    def __init__(self, batch_id: str, groups, **_kwargs):
+      self.batch_id = batch_id
+      self.groups = list(groups)
+      self._seq = 0
+      self.released = False
+
+    def err(self):
+      return None
+
+    async def acquire(self, pool: str, *, timeout: float, pod_annotations=None):
+      self._seq += 1
+      return Member(
+          claim_name=f"cl-{self._seq}",
+          warmpool=pool,
+          state=MemberState.READY,
+          sandbox_name=f"sb-{self._seq}",
+          pod_name=f"pod-{self._seq}",
+          pod_ips=("10.9.0.1",),
+      )
+
+    def get_member(self, claim_name: str):
+      return None
+
+    async def connect(self, member: Member):
+      if member.claim_name == "cl-2":
+        connect_entered.set()
+        await connect_gate.wait()
+      sb = MagicMock(
+          claim_name=member.claim_name,
+          sandbox_id=member.sandbox_name,
+          is_active=True,
+      )
+      sb.get_pod_name = AsyncMock(return_value="async-pod")
+      sb.get_pod_ip = AsyncMock(return_value="10.9.0.1")
+      sb.close_connection = AsyncMock()
+      return sb
+
+    async def release_member(self, member: Member):
+      released_claims.append(member.claim_name)
+
+    async def release_members(self):
+      return None
+
+    async def release(self):
+      self.released = True
+
+  fake_async_client = MagicMock()
+  fake_async_client.claim_batch = AsyncMock(
+      side_effect=lambda groups, **kw: _CancelOrRefreshBatch("cr-1", groups, **kw)
+  )
+  fake_async_client.close = AsyncMock()
+  c._async_sandbox_client = fake_async_client
+  c._async_loop = asyncio.get_running_loop()
+  c._async_init_lock = asyncio.Lock()
+
+  af = AsyncSandboxFleet(
+      FleetConfig(claim_mode="batch", max_concurrent=4, max_live_sandboxes=1,
+                  fail_fast=FailFastPolicy(enabled=False)),
+      registry=ClusterRegistry([c]),
+  )
+  t_list = af.load_tasks(["img-a", "img-a"])
+  await af.plan()
+  af._fleet._warmed["img-a"] = 2
+  await af._prepare_async_batch_clusters(af._fleet.plan_.entries)
+
+  # 1. refresh() on an AsyncSandbox handle switches cleanly to direct sync sandbox without setting coroutine as pod_name.
+  h1 = await af.acquire(t_list[0])
+  h1.refresh()
+  assert h1.pod_name == "pod-resumed-1"
+  assert isinstance(h1.pod_name, str)
+  await af.release(h1)
+  assert af._fleet._claims_reserved == 0
+
+  # 2. Cancelling acquire() mid-connect releases the claim in background AND frees _claims_reserved immediately.
+  t_cancel = asyncio.create_task(af.acquire(t_list[1]))
+  await asyncio.wait_for(connect_entered.wait(), 2.0)
+  assert af._fleet._claims_reserved == 1
+  t_cancel.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await t_cancel
+  await asyncio.sleep(0.02)
+  assert af._fleet._claims_reserved == 0
+  assert released_claims == ["cl-1", "cl-2"]
+  connect_gate.set()
+  await af.teardown()
+  await af.aclose()
+
+
+@pytest.mark.asyncio
+async def test_async_precheck_pools_uses_bulk_lists_and_windowed_fleet_prechecks_windows(make_cluster):
+  from unittest.mock import patch
+  from kubernetes_asyncio import client as async_k8s_client
+  from k8s_agent_sandbox.async_k8s_helper import AsyncK8sHelper
+  from k8s_agent_sandbox.async_sandbox_batch import _precheck_pools as async_precheck_pools
+
+  helper = AsyncK8sHelper.__new__(AsyncK8sHelper)
+  helper._initialized = True
+  helper._init_lock = asyncio.Lock()
+  api = async_k8s_client.CustomObjectsApi.__new__(async_k8s_client.CustomObjectsApi)
+  helper.custom_objects_api = api
+
+  list_calls: list[str] = []
+
+  async def _fake_list(_self, *, plural, **_kwargs):
+    list_calls.append(plural)
+    if plural == "sandboxwarmpools":
+      return {
+          "metadata": {},
+          "items": [
+              {
+                  "metadata": {"name": f"pool-{i}"},
+                  "spec": {"sandboxTemplateRef": {"name": f"tpl-{i}"}},
+                  "status": {"readyReplicas": i + 1},
+              }
+              for i in range(5)
+          ],
+      }
+    return {
+        "metadata": {},
+        "items": [{"metadata": {"name": f"tpl-{i}"}} for i in range(5)],
+    }
+
+  with patch.object(async_k8s_client.CustomObjectsApi, "list_namespaced_custom_object", _fake_list):
+    ready = await async_precheck_pools(
+        helper,
+        [f"pool-{i}" for i in range(5)],
+        "ns-1",
+        max_concurrency=8,
+    )
+  assert ready == {f"pool-{i}": i + 1 for i in range(5)}
+  assert sorted(list_calls) == ["sandboxtemplates", "sandboxwarmpools"]
+
+  # Also verify windowed AsyncSandboxFleet calls precheck_pools on subsequent windows.
+  from agent_sandbox_rl.cluster import Cluster
+  from agent_sandbox_rl.config import ClusterConfig
+
+  c = Cluster(
+      ClusterConfig(name="win-c1", namespace="ns1"),
+      api_client=MagicMock(),
+      async_api_client=MagicMock(),
+  )
+  c.resources = MagicMock()
+  c.resources.labels = {}
+  c.resources.namespace = "ns1"
+  c.resources.list_claims.return_value = []
+  c.resources.list_leases.return_value = []
+  c.resources.list_warmpools.return_value = []
+  c.resources.list_templates.return_value = []
+  c.resources.count_pods.return_value = 0
+  seeded_windows: list[dict[str, int]] = []
+  prechecked_windows: list[list[str]] = []
+
+  class _FakeWindowAsyncBatch:
+    def __init__(self, batch_id: str, groups, **kwargs):
+      self.batch_id = batch_id
+      self.groups = list(groups)
+      self.released = False
+
+    def err(self):
+      return None
+
+    async def seed_checked_pools(self, ready_by_pool):
+      seeded_windows.append(dict(ready_by_pool))
+
+    async def precheck_pools(self, pools, timeout=None):
+      prechecked_windows.append(list(pools))
+
+    async def acquire(self, pool: str, *, timeout: float, pod_annotations=None):
+      return Member(
+          claim_name=f"cl-{pool}",
+          warmpool=pool,
+          state=MemberState.READY,
+          sandbox_name=f"sb-{pool}",
+          pod_name=f"pod-{pool}",
+          pod_ips=("10.3.0.9",),
+      )
+
+    def get_member(self, claim_name: str):
+      return None
+
+    async def connect(self, member: Member):
+      sb = MagicMock(
+          claim_name=member.claim_name,
+          sandbox_id=member.sandbox_name,
+          is_active=True,
+      )
+      sb.close_connection = AsyncMock()
+      return sb
+
+    async def release_members(self):
+      return None
+
+    async def release_member(self, member):
+      return None
+
+    async def release(self):
+      self.released = True
+
+  fake_async_client = MagicMock()
+  fake_async_client.claim_batch = AsyncMock(
+      side_effect=lambda groups, **kw: _FakeWindowAsyncBatch("wb-1", groups, **kw)
+  )
+  fake_async_client.close = AsyncMock()
+  c._async_sandbox_client = fake_async_client
+  c._async_loop = asyncio.get_running_loop()
+  c._async_init_lock = asyncio.Lock()
+
+  af = AsyncSandboxFleet(
+      FleetConfig(
+          claim_mode="batch",
+          max_concurrent=4,
+          window_size=2,
+          fail_fast=FailFastPolicy(enabled=False),
+      ),
+      registry=ClusterRegistry([c]),
+  )
+  af.load_tasks(["img-0", "img-1", "img-2", "img-3"])
+  af._fleet.warm_images = MagicMock(
+      side_effect=lambda imgs, **_kw: af._fleet._warmed.update({img: 1 for img in imgs})
+  )
+  af._fleet.unwarm_images = MagicMock()
+  af._fleet.preflight = MagicMock()
+
+  async def _noop_proc(_t, h):
+    return h.pod_name
+
+  out = await af.run(_noop_proc, strategy="sliding", concurrency=2)
+  assert len(out) == 4 and all(isinstance(x, str) and x.startswith("sb-pool-") for x in out)
+  # Window 0 opened claim_batch with 2 pools; Window 1 seeded its 2 warm_images-verified pools with 0 extra LISTs!
+  assert len(seeded_windows) == 1
+  assert len(seeded_windows[0]) == 2
+  assert prechecked_windows == []
+  await af.aclose()
+
+
+@pytest.mark.asyncio
+async def test_sync_release_all_on_async_batch_handles_and_defer_tail_isolation(
+    make_cluster, monkeypatch
+):
+  from agent_sandbox_rl.cluster import Cluster
+  from agent_sandbox_rl.config import ClusterConfig
+
+  monkeypatch.setattr("agent_sandbox_rl.preflight.preflight_cluster",
+                      lambda cluster, **kw: MagicMock(ok=True, checks=[]))
+  c = Cluster(ClusterConfig(name="c-sync-rel", namespace="ns1", in_cluster=True),
+              api_client=MagicMock(),
+              async_api_client=MagicMock())
+  c.resources = MagicMock()
+  c.resources.labels = {}
+  c.resources.namespace = "ns1"
+  c.resources.list_claims.return_value = []
+  c.resources.list_leases.return_value = []
+  c.resources.list_warmpools.return_value = []
+  c.resources.list_templates.return_value = []
+  c.resources.count_pods.return_value = 0
+
+  released_members: list[str] = []
+  fail_bulk = False
+
+  class _FakeAsyncBatch:
+    def __init__(self, batch_id: str, groups, **kwargs):
+      self.batch_id = batch_id
+      self.groups = list(groups)
+      self._state = MagicMock()
+      self._state.delete_seq.return_value = 7
+      self._connected = {}
+      self._ord = 0
+
+    def err(self):
+      return None
+
+    async def acquire(self, pool: str, *, timeout: float, pod_annotations=None):
+      self._ord += 1
+      return Member(
+          claim_name=f"cl-{self._ord}",
+          warmpool=pool,
+          state=MemberState.READY,
+          sandbox_name=f"sb-{self._ord}",
+          pod_name=f"pod-{self._ord}",
+          pod_ips=("10.4.0.2",),
+      )
+
+    def get_member(self, claim_name: str):
+      return None
+
+    async def connect(self, member: Member):
+      sb = MagicMock(
+          claim_name=member.claim_name,
+          sandbox_id=member.sandbox_name,
+          is_active=True,
+      )
+      sb.close_connection = AsyncMock()
+      return sb
+
+    async def release_members(self):
+      if fail_bulk:
+        raise RuntimeError("simulated bulk deletecollection error")
+
+    async def release_member(self, member):
+      released_members.append(member.claim_name)
+
+    async def release(self):
+      return None
+
+  fake_async_client = MagicMock()
+  fake_async_client.claim_batch = AsyncMock(
+      side_effect=lambda groups, **kw: _FakeAsyncBatch("ab-1", groups, **kw)
+  )
+  fake_async_client.close = AsyncMock()
+  c._async_sandbox_client = fake_async_client
+  c._async_loop = asyncio.get_running_loop()
+  c._async_init_lock = asyncio.Lock()
+
+  af = AsyncSandboxFleet(
+      FleetConfig(claim_mode="batch", max_concurrent=4,
+                  fail_fast=FailFastPolicy(enabled=False)),
+      registry=ClusterRegistry([c]),
+  )
+  tasks = af.load_tasks(["img-a", "img-b", "img-c"])
+  af._fleet.plan()
+  for e in af._fleet.plan_.entries:
+    af._fleet._warmed[e.image] = 1
+  await af._prepare_async_batch_clusters(af._fleet.plan_.entries, just_warmed=True)
+
+  # Finding #1 & #9.1: Sync SandboxFleet.release_all() on >=2 AsyncBatchClaim handles
+  # must NOT leave an unawaited coroutine and must delete claims cleanly.
+  h1 = await af.acquire(tasks[0])
+  h2 = await af.acquire(tasks[1])
+  await asyncio.to_thread(af._fleet.release_all)
+  assert set(released_members) == {h1.claim_name, h2.claim_name}
+  assert af.handles() == []
+
+  # Finding #7: Foreign handle held outside _process_parallel is NOT bulk-deleted,
+  # and bulk release errors are captured into results rather than crashing.
+  foreign = await af.acquire(tasks[2])
+  res_ok = await af._process_parallel(tasks[:2], lambda _t, h: h.pod_name, 2)
+  assert len(res_ok) == 2 and all(isinstance(r, str) for r in res_ok)
+  assert [h.claim_name for h in af.handles()] == [foreign.claim_name]
+  await af.release(foreign)
+
+  fail_bulk = True
+  res_err = await af._process_parallel(tasks[:2], lambda _t, h: h.pod_name, 2)
+  assert len(res_err) == 2 and all(isinstance(r, RuntimeError) for r in res_err)
+  fail_bulk = False
+  await af.release_all()
+  await af.aclose()
+
+
+def test_pool_maxsize_resizes_aiohttp_connector_and_clamps_small_pools(make_cluster):
+  from types import SimpleNamespace
+  from agent_sandbox_rl.cluster import Cluster
+  from agent_sandbox_rl.config import BatchClaimConfig, ClusterConfig
+  from agent_sandbox_rl.batch_claims import BatchClaims
+
+  fake_connector = SimpleNamespace(_limit=100)
+  fake_pm = SimpleNamespace(connector=fake_connector)
+  fake_async_api = SimpleNamespace(
+      configuration=SimpleNamespace(connection_pool_maxsize=100),
+      rest_client=SimpleNamespace(pool_manager=fake_pm),
+  )
+  c = Cluster(
+      ClusterConfig(name="c-conn", namespace="ns1", in_cluster=True),
+      api_client=MagicMock(),
+      async_api_client=fake_async_api,
+      pool_maxsize=100,
+  )
+  c.ensure_pool_maxsize(600)
+  assert fake_connector._limit == 600
+  assert fake_async_api.configuration.connection_pool_maxsize == 600
+
+  # Default BatchClaimConfig() clamps max_in_flight to pool_size - 2 on small injected pools.
+  c_small = _batch_cluster(make_cluster, "c-small")
+  c_small.sandbox_client.k8s_helper.api_pool_size = MagicMock(return_value=30)
+  bc = BatchClaims(BatchClaimConfig(), ready_timeout=60, labels={})
+  captured_mif: list[int | None] = []
+  orig_cb = c_small.sandbox_client.claim_batch
+
+  def spy_cb(groups, **kw):
+    captured_mif.append(kw.get("max_in_flight"))
+    return orig_cb(groups, **kw)
+
+  c_small.sandbox_client.claim_batch = spy_cb
+  bc.prepare_clusters([(c_small, ["pool-1"])])
+  assert captured_mif == [28]
+  bc.release_all()
+
+
+@pytest.mark.asyncio
+async def test_ondemand_adopt_precedence_ws_utf8_and_inline_lost_pod(make_cluster):
+  from agent_sandbox_rl.cluster import Cluster
+  from agent_sandbox_rl.config import ClusterConfig
+  from agent_sandbox_rl.exceptions import (
+      FleetError,
+      FleetOvercommitError,
+      PoolNotFoundError,
+      SandboxLostError,
+  )
+
+  c = Cluster(
+      ClusterConfig(name="c-od", namespace="ns1", in_cluster=True),
+      api_client=MagicMock(),
+      async_api_client=MagicMock(),
+  )
+  c.resources = MagicMock()
+  c.resources.labels = {}
+  c.resources.namespace = "ns1"
+  c.resources.ensure_template.return_value = "tmpl-od"
+  c.resources.create_warmpool.return_value = "pool-od"
+  c.resources.get_warmpool.return_value = {"metadata": {"uid": "u1", "labels": {}}}
+  c.resources.list_claims.return_value = []
+  c.resources.list_leases.return_value = []
+  c.resources.list_warmpools.return_value = []
+  c.resources.list_templates.return_value = []
+  c.resources.count_pods.return_value = 0
+
+  af_adopt = AsyncSandboxFleet(
+      FleetConfig(
+          claim_mode="batch",
+          adopt_existing=True,
+          max_live_sandboxes=1,
+          fail_fast=FailFastPolicy(enabled=False),
+      ),
+      registry=ClusterRegistry([c]),
+  )
+  af_adopt._fleet.plan_ = MagicMock(for_image=MagicMock(return_value=None))
+  af_adopt._fleet._claims_reserved = 1
+  with pytest.raises(FleetOvercommitError):
+    await af_adopt.acquire(Task(id="t1", image="unplanned:v1"))
+  af_adopt._fleet._claims_reserved = 0
+  with pytest.raises(PoolNotFoundError):
+    await af_adopt.acquire(Task(id="t1", image="unplanned:v1"))
+  af_adopt._fleet._torndown = True
+  with pytest.raises(FleetError):
+    await af_adopt.acquire(Task(id="t1", image="unplanned:v1"))
+
+  # Inline still_reaches() in aexec avoids read_namespaced_pod_status GET.
+  dead_bc = MagicMock(expires_at=time.monotonic() + 60.0)
+  dead_bc.still_reaches.return_value = False
+  c.core_api = MagicMock()
+  c._async_exec_core_api = MagicMock()
+  h = SandboxHandle(
+      task=Task(id="t-lost", image="img:1"),
+      cluster_name="c-od",
+      claim_name="cl-lost",
+      sandbox_id="sb-lost",
+      pod_name="pod-lost",
+      hostname="sb-lost",
+      pod_ip="10.0.0.9",
+      sandbox=MagicMock(),
+      _cluster=c,
+      _batch_claim=dead_bc,
+  )
+  with pytest.MonkeyPatch.context() as mp:
+    mp.setattr(
+        "agent_sandbox_rl.handles.aexec_in_pod",
+        AsyncMock(side_effect=RuntimeError("ws dropped")),
+    )
+    with pytest.raises(SandboxLostError):
+      await h.aexec("true")
+  c.core_api.read_namespaced_pod_status.assert_not_called()
+  await af_adopt.aclose()
+
+
+def test_sequential_event_loops_teardown_fencing_and_ws_multibyte_utf8():
+  from types import SimpleNamespace
+  from kubernetes_asyncio import client as async_k8s_client
+  from kubernetes_asyncio.stream.ws_client import STDOUT_CHANNEL
+  from agent_sandbox_rl.cluster import Cluster, _build_fast_ws_core_api
+  from agent_sandbox_rl.config import ClusterConfig
+
+  # 1) _FastWsApiClient preserves split multibyte UTF-8 across WebSocket frames ("🚀" = f0 9f 9a 80).
+  async def _check_ws():
+    base_cfg = async_k8s_client.Configuration()
+    base_cfg.host = "https://127.0.0.1:6443"
+    ws_api, _core = await _build_fast_ws_core_api(
+        ClusterConfig(name="c-ws", namespace="ns1", in_cluster=True),
+        pool_maxsize=32,
+        base_configuration=base_cfg,
+    )
+    try:
+      class _FakeWsCtx:
+        async def __aenter__(self):
+          async def _gen():
+            yield SimpleNamespace(data=bytes([STDOUT_CHANNEL]) + b"\xf0\x9f")
+            yield SimpleNamespace(data=bytes([STDOUT_CHANNEL]) + b"\x9a\x80")
+          return _gen()
+        async def __aexit__(self, *exc):
+          return False
+
+      ws_api.rest_client.pool_manager.ws_connect = lambda *a, **kw: _FakeWsCtx()
+      resp = await ws_api.request("GET", "https://127.0.0.1:6443/api/v1/namespaces/ns1/pods/p/exec")
+      assert resp.data.decode("utf-8") == "🚀"
+    finally:
+      await ws_api.close()
+
+  asyncio.run(_check_ws())
+
+  # 2) Sequential asyncio.run() calls on the same Cluster & AsyncBatchClaims reset stale loop state.
+  base_cfg = async_k8s_client.Configuration()
+  base_cfg.host = "https://127.0.0.1:6443"
+  injected_async = MagicMock(configuration=base_cfg)
+  c = Cluster(
+      ClusterConfig(name="c-seq", namespace="ns1", in_cluster=True),
+      api_client=MagicMock(),
+      async_api_client=injected_async,
+  )
+  c.resources = MagicMock()
+  c.resources.labels = {}
+  c.resources.namespace = "ns1"
+  c.resources.list_claims.return_value = []
+  c.resources.list_leases.return_value = []
+  c.resources.list_warmpools.return_value = []
+  c.resources.list_templates.return_value = []
+  c.resources.count_pods.return_value = 0
+
+  opened_loops: list[asyncio.AbstractEventLoop] = []
+
+  class _LoopBatch:
+    def __init__(self, idx: int):
+      self.batch_id = f"lb-{idx}"
+      opened_loops.append(asyncio.get_running_loop())
+
+    def err(self):
+      return None
+
+    async def release(self):
+      return None
+
+  from agent_sandbox_rl.batch_claims import AsyncBatchClaims
+  abc = AsyncBatchClaims(BatchClaimConfig(), ready_timeout=60, labels={})
+
+  async def _open_on_loop(idx: int):
+    _, core = await _build_fast_ws_core_api(c.config, pool_maxsize=32, base_configuration=base_cfg)
+    assert core is not None
+    await c.async_exec_core_api()
+    fake_sc = MagicMock()
+    fake_sc.k8s_helper = MagicMock(api_pool_size=AsyncMock(return_value=64))
+    fake_sc.claim_batch = AsyncMock(return_value=_LoopBatch(idx))
+    fake_sc.close = AsyncMock()
+    c._async_sandbox_client = fake_sc
+    b = await abc._batch_for(c, "pool-1")
+    assert b.batch_id == f"lb-{idx}"
+    await c._async_ws_api_client.close()
+    c._async_ws_api_client = None
+    c._async_exec_core_api = None
+
+  asyncio.run(_open_on_loop(1))
+  asyncio.run(_open_on_loop(2))
+  assert len(opened_loops) == 2 and opened_loops[0] is not opened_loops[1]
+  # Cross-loop release_all() cleanly releases batches from closed Loop 1 as well as active Loop 3.
+  sync_released: list[str] = []
+  abc._sync_release_single_batch = lambda _cl, b, _bl, _lt: sync_released.append(b.batch_id)  # type: ignore[method-assign]
+  assert asyncio.run(abc.release_all()) == {}
+  assert sorted(sync_released) == ["lb-1", "lb-2"]
+
+
+def test_pass2_ws_errors_connected_tuple_atexit_and_bound_executor():
+  import aiohttp
+  from types import SimpleNamespace
+  from kubernetes_asyncio import client as async_k8s_client
+  from kubernetes_asyncio.stream.ws_client import STDOUT_CHANNEL
+  from agent_sandbox_rl.batch_claims import close_async_sandbox_sync
+  from agent_sandbox_rl.cluster import Cluster, _build_fast_ws_core_api
+  from agent_sandbox_rl.config import ClusterConfig
+
+  async def _check_ws_edge_cases():
+    base_cfg = async_k8s_client.Configuration()
+    base_cfg.host = "https://127.0.0.1:6443"
+    ws_api, core = await _build_fast_ws_core_api(
+        ClusterConfig(name="c-ws2", namespace="ns1", in_cluster=True),
+        pool_maxsize=16,
+        base_configuration=base_cfg,
+    )
+    try:
+      # 2a) Invalid UTF-8 bytes are replaced cleanly without UnicodeDecodeError in ApiClient.__call_api
+      class _BinaryWsCtx:
+        async def __aenter__(self):
+          async def _gen():
+            yield SimpleNamespace(type=aiohttp.WSMsgType.BINARY, data=bytes([STDOUT_CHANNEL]) + b"ok\xff\xfe!")
+          return _gen()
+        async def __aexit__(self, *exc):
+          return False
+
+      ws_api.rest_client.pool_manager.ws_connect = lambda *a, **kw: _BinaryWsCtx()
+      out = await core.connect_get_namespaced_pod_exec("p", "ns1", command=["true"])
+      assert "ok" in out and "\ufffd" in out
+
+      # 2b) WSMsgType.ERROR mid-stream raises instead of silently truncating
+      class _ErrWsCtx:
+        async def __aenter__(self):
+          class _Stream:
+            def exception(self):
+              return RuntimeError("pod killed mid-stream")
+            def __aiter__(self):
+              async def _gen():
+                yield SimpleNamespace(type=aiohttp.WSMsgType.ERROR, data=RuntimeError("pod killed"))
+              return _gen()
+          return _Stream()
+        async def __aexit__(self, *exc):
+          return False
+
+      ws_api.rest_client.pool_manager.ws_connect = lambda *a, **kw: _ErrWsCtx()
+      with pytest.raises(RuntimeError, match="pod killed"):
+        await core.connect_get_namespaced_pod_exec("p", "ns1", command=["true"])
+
+      # 2c) WSServerHandshakeError(404) raises ApiException(status=404) (no AttributeError on None.decode)
+      class _Handshake404Ctx:
+        async def __aenter__(self):
+          req_info = MagicMock()
+          raise aiohttp.WSServerHandshakeError(req_info, (), status=404, message="Not Found")
+        async def __aexit__(self, *exc):
+          return False
+
+      ws_api.rest_client.pool_manager.ws_connect = lambda *a, **kw: _Handshake404Ctx()
+      with pytest.raises(async_k8s_client.ApiException) as exc_info:
+        await core.connect_get_namespaced_pod_exec("p", "ns1", command=["true"])
+      assert exc_info.value.status == 404
+    finally:
+      await ws_api.close()
+
+  asyncio.run(_check_ws_edge_cases())
+
+  # 3) close_async_sandbox_sync unpacks (sandbox, pod_ip) tuples and invokes _close_for_atexit on closed loops
+  atexit_called: list[bool] = []
+
+  class _FakeClosedLoopAsyncSb:
+    def _close_for_atexit(self):
+      atexit_called.append(True)
+
+    async def close_connection(self):
+      raise AssertionError("should use _close_for_atexit when loop is None/closed")
+
+  close_async_sandbox_sync((_FakeClosedLoopAsyncSb(), "10.0.0.5"), None, None)
+  assert atexit_called == [True]
+
+  # 4) _is_default_executor recognizes bound self._process_parallel instances
+  c_dummy = Cluster(ClusterConfig(name="c-d", namespace="ns1", in_cluster=True), api_client=MagicMock())
+  af = AsyncSandboxFleet(FleetConfig(claim_mode="batch"), registry=ClusterRegistry([c_dummy]))
+  bound_one = af._process_parallel
+  assert af._is_default_executor(None) is True
+  assert af._is_default_executor(bound_one) is True
+  assert af._is_default_executor(lambda *a, **k: []) is False
+  af.close()
