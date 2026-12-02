@@ -3088,6 +3088,272 @@ def test_trust_env_skipped_only_when_no_proxy_or_netrc(monkeypatch, tmp_path):
   assert cluster_mod._env_configures_proxy_or_netrc() is True
 
 
+def _cluster_with_mock_apis():
+  from agent_sandbox_rl.cluster import Cluster
+  from agent_sandbox_rl.config import ClusterConfig
+
+  c = Cluster(ClusterConfig(name="c-reclaim", namespace="ns1", in_cluster=True), api_client=MagicMock())
+  c.custom_api = MagicMock()
+  c.core_api = MagicMock()
+  return c
+
+
+def test_delete_released_sandbox_deletes_sandbox_then_pod():
+  c = _cluster_with_mock_apis()
+  order: list[str] = []
+  c.custom_api.delete_namespaced_custom_object.side_effect = lambda **kw: order.append("sandbox")
+  c.core_api.delete_namespaced_pod.side_effect = lambda *a, **kw: order.append("pod")
+
+  c.delete_released_sandbox("sb-1", "pod-1")
+  c.delete_released_sandbox(None, "pod-2")  # claim never bound a sandbox: nothing to delete
+  c.delete_released_sandbox("sb-3", None)   # no pod recorded: only the Sandbox is deleted
+  c._released_sandbox_pool.shutdown(wait=True)
+
+  assert sorted(order) == ["pod", "sandbox", "sandbox"]
+  assert order.index("sandbox") < order.index("pod")
+  first = c.custom_api.delete_namespaced_custom_object.call_args_list[0].kwargs
+  assert (first["plural"], first["name"], first["namespace"]) == ("sandboxes", "sb-1", "ns1")
+  assert c.core_api.delete_namespaced_pod.call_args.args[:2] == ("pod-1", "ns1")
+
+
+def test_released_sandbox_deletes_stay_within_max_in_flight():
+  from agent_sandbox_rl import cluster as cluster_mod
+
+  c = _cluster_with_mock_apis()
+  c.limit_released_sandbox_deletes(4)
+  c.delete_released_sandbox("sb-1", None)
+  assert c._released_sandbox_pool._max_workers == 4
+  c._released_sandbox_pool.shutdown(wait=True)
+
+  c = _cluster_with_mock_apis()
+  c.limit_released_sandbox_deletes(1000)
+  c.delete_released_sandbox("sb-1", None)
+  assert c._released_sandbox_pool._max_workers == cluster_mod.RELEASED_SANDBOX_DELETE_WORKERS
+  c._released_sandbox_pool.shutdown(wait=True)
+
+
+def test_delete_released_sandbox_error_handling():
+  from kubernetes.client import ApiException
+
+  # A Sandbox that is already gone still has its pod deleted.
+  c = _cluster_with_mock_apis()
+  c.custom_api.delete_namespaced_custom_object.side_effect = ApiException(status=404)
+  c.delete_released_sandbox("sb-gone", "pod-1")
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert c.core_api.delete_namespaced_pod.call_count == 1
+  assert c._released_sandbox_disabled is False
+
+  # A Sandbox whose delete failed may still exist, so its pod is left alone.
+  c = _cluster_with_mock_apis()
+  c.custom_api.delete_namespaced_custom_object.side_effect = ApiException(status=500)
+  c.delete_released_sandbox("sb-1", "pod-1")
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert c.core_api.delete_namespaced_pod.call_count == 0
+  assert c._released_sandbox_disabled is False
+
+  # The first 403, on either object, turns the deletes off.
+  for forbidden in ("sandbox", "pod"):
+    c = _cluster_with_mock_apis()
+    if forbidden == "sandbox":
+      c.custom_api.delete_namespaced_custom_object.side_effect = ApiException(status=403)
+    else:
+      c.core_api.delete_namespaced_pod.side_effect = ApiException(status=403)
+    c.delete_released_sandbox("sb-1", "pod-1")
+    c._released_sandbox_pool.shutdown(wait=True)
+    assert c._released_sandbox_disabled is True
+    assert c.core_api.delete_namespaced_pod.call_count == (0 if forbidden == "sandbox" else 1)
+    c.delete_released_sandbox("sb-2", "pod-2")  # nothing more is queued
+    assert c.custom_api.delete_namespaced_custom_object.call_count == 1
+
+  # Enough requests in a row that never reach the API server ...
+  from agent_sandbox_rl import cluster as cluster_mod
+
+  c = _cluster_with_mock_apis()
+  c.custom_api.delete_namespaced_custom_object.side_effect = OSError("connection refused")
+  for i in range(cluster_mod.RELEASED_SANDBOX_MAX_ERRORS + 5):
+    c._delete_released_sandbox(f"sb-{i}", "pod")
+  # ... pause them for a while, without turning them off for good.
+  assert (c.custom_api.delete_namespaced_custom_object.call_count
+          == cluster_mod.RELEASED_SANDBOX_MAX_ERRORS)
+  assert c._released_sandbox_disabled is False
+  c._released_sandbox_paused_until = 0.0
+  c.custom_api.delete_namespaced_custom_object.side_effect = None
+  c._delete_released_sandbox("sb-later", "pod")
+  assert c.core_api.delete_namespaced_pod.call_count == 1
+
+  # A response with a status, even a failure, means the API server is reachable.
+  c = _cluster_with_mock_apis()
+  for i in range(cluster_mod.RELEASED_SANDBOX_MAX_ERRORS - 1):
+    c.custom_api.delete_namespaced_custom_object.side_effect = OSError("reset")
+    c._delete_released_sandbox(f"sb-{i}", None)
+  c.custom_api.delete_namespaced_custom_object.side_effect = ApiException(status=500)
+  c._delete_released_sandbox("sb-500", None)
+  c.custom_api.delete_namespaced_custom_object.side_effect = OSError("reset")
+  c._delete_released_sandbox("sb-after", None)
+  assert c._released_sandbox_paused_until == 0.0
+
+
+def test_batch_handle_deletes_its_sandbox_only_once_the_claim_is_deleted():
+  calls: list[tuple] = []
+  cluster = types.SimpleNamespace(
+      delete_released_sandbox=lambda sb, pod: calls.append((sb, pod)),
+      _sandbox_client=None, _async_sandbox_client=None)
+
+  def _handle():
+    return types.SimpleNamespace(
+        _cluster=cluster, claim_name="claim-1", sandbox=None, sandbox_id="sb-1", pod_name="pod-1",
+        _batch_claim=None,
+        delete_released_sandbox=lambda: SandboxHandle.delete_released_sandbox(h))
+
+  h = _handle()
+  SandboxHandle._cleanup_batch_after_remote_delete(h)
+  assert calls == [("sb-1", "pod-1")]
+
+  # Teardown finalizes handles before the batch's deletecollection has run.
+  calls.clear()
+  h = _handle()
+  SandboxHandle._cleanup_batch_after_remote_delete(h, claim_deleted=False)
+  assert calls == []
+  SandboxHandle.delete_released_sandbox(h)
+  assert calls == [("sb-1", "pod-1")]
+
+
+# Paste at the end of examples/agent-sandbox-rl/tests/test_batch_claims.py.
+# Uses names that file already defines or imports: FakeBatch (via _batch_cluster),
+# _FakeAsyncBatch, _fleet, AsyncSandboxFleet, BatchError, ClusterRegistry,
+# FailFastPolicy, FleetConfig, AsyncMock, MagicMock, asyncio, pytest.
+
+
+def _record_teardown_order(cluster, events: list[tuple]) -> None:
+  """Record this cluster's released-sandbox deletes in ``events``."""
+  cluster.delete_released_sandbox = (
+      lambda sandbox, pod: events.append(("delete_sandbox", sandbox, pod)))
+
+
+def test_teardown_deletes_released_sandboxes_only_after_the_batch_claims(make_cluster):
+  c = _batch_cluster(make_cluster)
+  events: list[tuple] = []
+  _record_teardown_order(c, events)
+  f = _fleet(ClusterRegistry([c]), fail_fast=FailFastPolicy(enabled=False))
+  f.load_tasks(["img"] * 3)
+  f.plan()
+  handles = [f.acquire(t) for t in f.tasks]
+  batch = c.batches[0]
+  delete_claims = batch.release
+
+  def release():
+    # A live claim whose Sandbox is gone adopts another warm sandbox, so nothing
+    # may have been deleted by the time the batch starts deleting its claims.
+    events.append(("claims_delete_started", len(events)))
+    delete_claims()
+    events.append(("claims_deleted",))
+  batch.release = release
+
+  f.teardown()
+
+  assert events[0] == ("claims_delete_started", 0)
+  assert events[1] == ("claims_deleted",)
+  assert sorted(events[2:]) == sorted(
+      ("delete_sandbox", h.sandbox_id, h.pod_name) for h in handles)
+  assert batch.released_members == []            # the claims went with batch.release()
+
+
+def test_teardown_keeps_sandboxes_of_a_batch_whose_release_failed(make_cluster):
+  c = _batch_cluster(make_cluster)
+  events: list[tuple] = []
+  _record_teardown_order(c, events)
+  f = _fleet(ClusterRegistry([c]), fail_fast=FailFastPolicy(enabled=False))
+  f.load_tasks(["img"] * 3)
+  f.plan()
+  for t in f.tasks:
+    f.acquire(t)
+  c.batches[0].release = MagicMock(side_effect=BatchError("lease lost"))
+
+  with pytest.raises(BatchError, match="lease lost"):
+    f.teardown()
+
+  c.batches[0].release.assert_called_once()
+  assert events == []                            # the claims may still be live
+
+
+def _native_async_batch_fleet(name: str):
+  from agent_sandbox_rl.cluster import Cluster
+  from agent_sandbox_rl.config import ClusterConfig
+
+  c = Cluster(ClusterConfig(name=name, namespace="ns1"),
+              api_client=MagicMock(), async_api_client=MagicMock())
+  c.resources = MagicMock()
+  c.resources.labels = {}
+  c.resources.namespace = "ns1"
+  c.resources.ensure_template.return_value = "tmpl"
+  c.resources.create_warmpool.return_value = True
+  c.resources.wait_for_pool_ready.return_value = True
+  for listing in ("list_claims", "list_leases", "list_warmpools", "list_templates"):
+    getattr(c.resources, listing).return_value = []
+  c.resources.count_pods.return_value = 0
+
+  batches: list[_FakeAsyncBatch] = []
+
+  async def claim_batch(groups, **kwargs):
+    batches.append(_FakeAsyncBatch(f"{name}-{len(batches) + 1}", groups, **kwargs))
+    return batches[-1]
+
+  async_client = MagicMock()
+  async_client.claim_batch = AsyncMock(side_effect=claim_batch)
+  async_client.close = AsyncMock()
+  c._async_sandbox_client = async_client
+  c._async_loop = asyncio.get_running_loop()
+  c._async_init_lock = asyncio.Lock()
+  af = AsyncSandboxFleet(
+      FleetConfig(claim_mode="batch", max_concurrent=8,
+                  fail_fast=FailFastPolicy(enabled=False)),
+      registry=ClusterRegistry([c]))
+  return c, af, batches
+
+
+async def test_async_teardown_deletes_released_sandboxes_only_after_the_batch_claims():
+  c, af, batches = _native_async_batch_fleet("order-ok")
+  events: list[tuple] = []
+  _record_teardown_order(c, events)
+  af.load_tasks(["img-a"] * 3)
+  af._fleet.plan()
+  handles = await af.acquire_batch(af.tasks)
+  assert len(batches) == 1
+  delete_claims = batches[0].release
+
+  async def release():
+    events.append(("claims_delete_started", len(events)))
+    await delete_claims()
+    events.append(("claims_deleted",))
+  batches[0].release = release
+
+  await af.teardown()
+  await af.aclose()
+
+  assert events[0] == ("claims_delete_started", 0)
+  assert events[1] == ("claims_deleted",)
+  assert sorted(events[2:]) == sorted(
+      ("delete_sandbox", h.sandbox_id, h.pod_name) for h in handles)
+  assert batches[0].released_members == []
+
+
+async def test_async_teardown_keeps_sandboxes_of_a_batch_whose_release_failed():
+  c, af, batches = _native_async_batch_fleet("order-fail")
+  events: list[tuple] = []
+  _record_teardown_order(c, events)
+  af.load_tasks(["img-a"] * 3)
+  af._fleet.plan()
+  await af.acquire_batch(af.tasks)
+  batches[0].release = AsyncMock(side_effect=BatchError("lease lost"))
+
+  with pytest.raises(BatchError, match="lease lost"):
+    await af.teardown()
+  await af.aclose()
+
+  assert batches[0].release.await_count >= 1
+  assert events == []
+
+
 def test_exec_retries_a_connection_that_was_never_established():
   import aiohttp
   from kubernetes_asyncio import client as async_k8s_client
@@ -3154,3 +3420,221 @@ def test_exec_retries_a_connection_that_was_never_established():
   exc, calls = asyncio.run(_run([_Ctx(stream_error=not_established)]))
   assert isinstance(exc, aiohttp.ConnectionTimeoutError)
   assert calls == 1
+
+
+def test_released_sandboxes_with_claim_uids_are_deleted_together_by_label(monkeypatch):
+  from kubernetes.client import ApiException
+
+  from agent_sandbox_rl import cluster as cluster_mod
+
+  monkeypatch.setattr(cluster_mod, "RELEASED_SANDBOX_BATCH_WINDOW_SECONDS", 0.05)
+  monkeypatch.setattr(cluster_mod, "RELEASED_SANDBOX_BATCH_SIZE", 3)
+
+  def _labelled(uid):
+    return {"metadata": {"labels": {cluster_mod.CLAIM_UID_LABEL: uid}}}
+
+  # The controller labels Sandboxes: 5 releases go out as 2 batches of 2 requests each.
+  c = _cluster_with_mock_apis()
+  c.custom_api.get_namespaced_custom_object.return_value = _labelled("uid-0")
+  for i in range(5):
+    c.delete_released_sandbox(f"sb-{i}", f"pod-{i}", claim_uid=f"uid-{i}")
+  c._released_sandbox_pool.shutdown(wait=True)
+  sandbox_selectors = [k.kwargs["label_selector"]
+                       for k in c.custom_api.delete_collection_namespaced_custom_object.call_args_list]
+  pod_selectors = [k.kwargs["label_selector"]
+                   for k in c.core_api.delete_collection_namespaced_pod.call_args_list]
+  # Batches run side by side, so only their contents are fixed, not their order.
+  assert sorted(sandbox_selectors) == sorted(pod_selectors) == [
+      "agents.x-k8s.io/claim-uid in (uid-0,uid-1,uid-2)",
+      "agents.x-k8s.io/claim-uid in (uid-3,uid-4)",
+  ]
+  assert c.custom_api.get_namespaced_custom_object.call_count == 1
+  assert c.custom_api.delete_namespaced_custom_object.call_count == 0
+  assert c.core_api.delete_namespaced_pod.call_count == 0
+
+  # A controller that does not label Sandboxes: deleting pods by label would leave
+  # each Sandbox to start a replacement, so every release is deleted by name.
+  c = _cluster_with_mock_apis()
+  c.custom_api.get_namespaced_custom_object.return_value = {"metadata": {"labels": {}}}
+  for i in range(2):
+    c.delete_released_sandbox(f"sb-{i}", f"pod-{i}", claim_uid=f"uid-{i}")
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert c.custom_api.delete_collection_namespaced_custom_object.call_count == 0
+  assert c.core_api.delete_collection_namespaced_pod.call_count == 0
+  assert c.custom_api.delete_namespaced_custom_object.call_count == 2
+  assert c.core_api.delete_namespaced_pod.call_count == 2
+
+  # No deletecollection access: fall back to deleting by name, and stay there.
+  c = _cluster_with_mock_apis()
+  c.custom_api.get_namespaced_custom_object.return_value = _labelled("uid-0")
+  c.custom_api.delete_collection_namespaced_custom_object.side_effect = ApiException(status=403)
+  c.delete_released_sandbox("sb-0", "pod-0", claim_uid="uid-0")
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert c.core_api.delete_collection_namespaced_pod.call_count == 0
+  assert c.custom_api.delete_namespaced_custom_object.call_count == 1
+  assert c._released_sandbox_by_label is False
+  assert c._released_sandbox_disabled is False
+
+  # A failed Sandbox request leaves the pods alone.
+  c = _cluster_with_mock_apis()
+  c.custom_api.get_namespaced_custom_object.return_value = _labelled("uid-0")
+  c.custom_api.delete_collection_namespaced_custom_object.side_effect = ApiException(status=500)
+  c.delete_released_sandbox("sb-0", "pod-0", claim_uid="uid-0")
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert c.core_api.delete_collection_namespaced_pod.call_count == 0
+  assert c.core_api.delete_namespaced_pod.call_count == 0
+
+
+def _release_and_wait_for_flush(c, i):
+  c.delete_released_sandbox(f"sb-{i}", f"pod-{i}", claim_uid=f"uid-{i}")
+  deadline = time.monotonic() + 5
+  while c._released_sandbox_flush_queued and time.monotonic() < deadline:
+    time.sleep(0.005)
+  assert c._released_sandbox_flush_queued is False
+
+
+def test_released_sandbox_label_probe_decides_when_the_first_sandbox_is_gone(monkeypatch):
+  from kubernetes.client import ApiException
+
+  from agent_sandbox_rl import cluster as cluster_mod
+
+  monkeypatch.setattr(cluster_mod, "RELEASED_SANDBOX_BATCH_WINDOW_SECONDS", 0.05)
+
+  def _get(present):
+    def get(**kw):
+      if kw["name"] not in present:
+        raise ApiException(status=404)
+      return {"metadata": {"labels": present[kw["name"]]}}
+    return get
+
+  # The garbage collector already removed the first released Sandbox; the next
+  # one of the batch still shows the label.
+  c = _cluster_with_mock_apis()
+  c.custom_api.get_namespaced_custom_object.side_effect = _get(
+      {"sb-1": {cluster_mod.CLAIM_UID_LABEL: "uid-1"}})
+  for i in range(3):
+    c.delete_released_sandbox(f"sb-{i}", f"pod-{i}", claim_uid=f"uid-{i}")
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert c._released_sandbox_by_label is True
+  assert [k.kwargs["name"] for k in c.custom_api.get_namespaced_custom_object.call_args_list] == [
+      "sb-0", "sb-1"]
+  assert c.custom_api.list_namespaced_custom_object.call_count == 0
+  assert c.custom_api.delete_collection_namespaced_custom_object.call_count == 1
+  assert c.custom_api.delete_namespaced_custom_object.call_count == 0
+
+  # The next one exists without the label: this controller does not set it.
+  c = _cluster_with_mock_apis()
+  c.custom_api.get_namespaced_custom_object.side_effect = _get({"sb-1": {}})
+  for i in range(3):
+    c.delete_released_sandbox(f"sb-{i}", f"pod-{i}", claim_uid=f"uid-{i}")
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert c._released_sandbox_by_label is False
+  assert c.custom_api.list_namespaced_custom_object.call_count == 0
+  assert c.custom_api.delete_collection_namespaced_custom_object.call_count == 0
+  assert c.core_api.delete_collection_namespaced_pod.call_count == 0
+  assert c.custom_api.delete_namespaced_custom_object.call_count == 3
+
+  # Every candidate is gone, but another claim's Sandbox in the namespace carries
+  # the label. Only three of the batch are read before the one list.
+  c = _cluster_with_mock_apis()
+  c.custom_api.get_namespaced_custom_object.side_effect = ApiException(status=404)
+  c.custom_api.list_namespaced_custom_object.return_value = {
+      "items": [{"metadata": {"labels": {cluster_mod.CLAIM_UID_LABEL: "other"}}}]}
+  for i in range(5):
+    c.delete_released_sandbox(f"sb-{i}", f"pod-{i}", claim_uid=f"uid-{i}")
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert c._released_sandbox_by_label is True
+  assert c.custom_api.get_namespaced_custom_object.call_count == 3
+  listed = c.custom_api.list_namespaced_custom_object.call_args
+  assert listed.kwargs["label_selector"] == "agents.x-k8s.io/claim-uid"
+  assert listed.kwargs["limit"] == 1
+  assert listed.kwargs["namespace"] == "ns1"
+  assert c.custom_api.delete_collection_namespaced_custom_object.call_count == 1
+  assert c.custom_api.delete_namespaced_custom_object.call_count == 0
+
+
+def test_released_sandbox_label_probe_backs_off_while_undecided(monkeypatch):
+  from kubernetes.client import ApiException
+
+  from agent_sandbox_rl import cluster as cluster_mod
+
+  monkeypatch.setattr(cluster_mod, "RELEASED_SANDBOX_BATCH_WINDOW_SECONDS", 0.005)
+  # Every released Sandbox is gone and no Sandbox carries the label: nothing to
+  # decide on, so each batch is deleted by name and the probe runs on the 1st,
+  # 2nd, 4th and 8th of 8 batches instead of on every one.
+  c = _cluster_with_mock_apis()
+  c.custom_api.get_namespaced_custom_object.side_effect = ApiException(status=404)
+  c.custom_api.list_namespaced_custom_object.return_value = {"items": []}
+  for i in range(8):
+    _release_and_wait_for_flush(c, i)
+  assert c._released_sandbox_by_label is None
+  assert c.custom_api.get_namespaced_custom_object.call_count == 4
+  assert c.custom_api.list_namespaced_custom_object.call_count == 4
+  # No list access leaves the question open; it does not turn the deletes off.
+  c.custom_api.list_namespaced_custom_object.side_effect = ApiException(status=403)
+  for i in range(8, 16):
+    _release_and_wait_for_flush(c, i)
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert c.custom_api.list_namespaced_custom_object.call_count == 5
+  assert c._released_sandbox_by_label is None
+  assert c._released_sandbox_disabled is False
+  assert c.custom_api.delete_collection_namespaced_custom_object.call_count == 0
+  assert c.core_api.delete_collection_namespaced_pod.call_count == 0
+  assert c.custom_api.delete_namespaced_custom_object.call_count == 16
+  assert c.core_api.delete_namespaced_pod.call_count == 16
+
+
+def test_released_sandbox_403_log_names_the_object(caplog):
+  from kubernetes.client import ApiException
+
+  c = _cluster_with_mock_apis()
+  c.custom_api.delete_namespaced_custom_object.side_effect = ApiException(status=403)
+  with caplog.at_level("INFO", logger="agent_sandbox_rl.cluster"):
+    c.delete_released_sandbox("sb-1", "pod-1")
+    c._released_sandbox_pool.shutdown(wait=True)
+  assert "no delete access to released Sandboxes;" in caplog.text
+
+
+def test_batch_handle_passes_its_claim_uid_to_the_released_sandbox_delete():
+  calls: list[tuple] = []
+  cluster = types.SimpleNamespace(
+      delete_released_sandbox=lambda sb, pod, **kw: calls.append((sb, pod, kw)))
+  handle = types.SimpleNamespace(
+      _cluster=cluster, sandbox_id="sb-1", pod_name="pod-1",
+      _batch_claim=types.SimpleNamespace(member=types.SimpleNamespace(claim_uid="uid-1")))
+  SandboxHandle.delete_released_sandbox(handle)
+  handle._batch_claim = types.SimpleNamespace(member=types.SimpleNamespace(claim_uid=None))
+  SandboxHandle.delete_released_sandbox(handle)
+  assert calls == [("sb-1", "pod-1", {"claim_uid": "uid-1"}), ("sb-1", "pod-1", {})]
+
+
+def test_released_sandbox_flusher_recovers_after_it_raises(monkeypatch):
+  from agent_sandbox_rl import cluster as cluster_mod
+
+  monkeypatch.setattr(cluster_mod, "RELEASED_SANDBOX_BATCH_WINDOW_SECONDS", 0.01)
+  c = _cluster_with_mock_apis()
+  probes: list[str] = []
+
+  def probe(batch):
+    probes.append(batch[0][2])
+    if len(probes) == 1:
+      raise TypeError("unexpected")
+    return True
+  c._sandbox_has_claim_uid_label = probe
+
+  c.delete_released_sandbox("sb-0", "pod-0", claim_uid="uid-0")
+  deadline = time.monotonic() + 5
+  while (not probes or c._released_sandbox_flush_queued) and time.monotonic() < deadline:
+    time.sleep(0.01)
+  # The failed flusher must not leave later releases queued behind a flag nobody clears.
+  assert probes == ["uid-0"]
+  assert c._released_sandbox_flush_queued is False
+
+  c.delete_released_sandbox("sb-1", "pod-1", claim_uid="uid-1")
+  deadline = time.monotonic() + 5
+  while c._released_sandbox_flush_queued and time.monotonic() < deadline:
+    time.sleep(0.01)
+  c._released_sandbox_pool.shutdown(wait=True)
+  assert probes == ["uid-0", "uid-1"]
+  assert c.core_api.delete_collection_namespaced_pod.call_count == 1
+  assert c._released_sandbox_pending == []
