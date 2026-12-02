@@ -22,6 +22,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from k8s_agent_sandbox import BatchError, Member, MemberState
+from k8s_agent_sandbox.batch_utils import BATCH_REQUEST_TIMEOUT_SECONDS
 from k8s_agent_sandbox.exceptions import SandboxNotReadyError
 from kubernetes import client
 from pydantic import ValidationError
@@ -365,7 +366,8 @@ def test_teardown_releases_every_batch(make_cluster):
   assert len(c.batches) == 2
   f.teardown()
   assert c.batches[0].released_members == []
-  c.resources.delete_claim.assert_called_once_with(h0.claim_name)
+  c.resources.delete_claim.assert_called_once_with(
+      h0.claim_name, request_timeout=BATCH_REQUEST_TIMEOUT_SECONDS)
   assert c.batches[1].released_members == [h1.claim_name]
   assert all(b.released for b in c.batches)
   assert c.active_claims == 0 and f._claims_reserved == 0
@@ -409,7 +411,8 @@ def test_acquire_racing_teardown_leaves_no_batch_open(make_cluster):
 
 def test_claim_landing_after_teardown_falls_back_to_direct_claim_delete(make_cluster):
   # Window 1 runs teardown inside batch.acquire before batch.connect, so connect
-  # raises BatchError on the released batch and rollback deletes the claim directly.
+  # raises BatchError on the released batch and rollback deletes the claim
+  # directly with a bounded request_timeout.
   c = _batch_cluster(make_cluster)
   f = _fleet(ClusterRegistry([c]))
   f.load_tasks(["img", "img"])
@@ -426,12 +429,13 @@ def test_claim_landing_after_teardown_falls_back_to_direct_claim_delete(make_clu
   with pytest.raises(BatchError):
     f.acquire(f.tasks[1])
   assert b.released_members == [h0.claim_name]
-  c.resources.delete_claim.assert_called_once_with(f"{b.batch_id}-2")
+  c.resources.delete_claim.assert_called_once_with(
+      f"{b.batch_id}-2", request_timeout=BATCH_REQUEST_TIMEOUT_SECONDS)
   assert f._claims_reserved == 0
 
   # Window 2 runs teardown after batch.connect returns, so fleet.acquire sees
-  # _torndown, deletes the claim directly once release_member rejects the released
-  # batch, and raises FleetError without calling sandbox.terminate().
+  # _torndown, deletes the claim directly once release_member rejects the
+  # released batch, and raises FleetError without calling sandbox.terminate().
   c2 = _batch_cluster(make_cluster)
   f2 = _fleet(ClusterRegistry([c2]))
   f2.load_tasks(["img", "img"])
@@ -448,7 +452,8 @@ def test_claim_landing_after_teardown_falls_back_to_direct_claim_delete(make_clu
   with pytest.raises(FleetError):
     f2.acquire(f2.tasks[1])
   assert b2.released_members == [h2.claim_name]
-  c2.resources.delete_claim.assert_called_once_with(f"{b2.batch_id}-2")
+  c2.resources.delete_claim.assert_called_once_with(
+      f"{b2.batch_id}-2", request_timeout=BATCH_REQUEST_TIMEOUT_SECONDS)
   assert not b2.connected[-1].terminate.called
   assert f2._claims_reserved == 0
 
@@ -486,8 +491,12 @@ def test_stopped_batch_is_replaced_and_old_members_still_release(make_cluster):
   c.resources.delete_claim.side_effect = None
   f.release(old)
   assert c.batches[0].released_members == []
-  c.resources.delete_claim.assert_called_with(old.claim_name)
+  c.resources.delete_claim.assert_called_with(
+      old.claim_name, request_timeout=BATCH_REQUEST_TIMEOUT_SECONDS)
+  assert not old.sandbox.terminate.called
   assert c.active_claims == 1 and f._claims_reserved == 1
+  f.teardown()
+  assert all(b.released for b in c.batches)
 
 
 def test_failure_after_acquire_releases_the_member(make_cluster, monkeypatch):
@@ -510,6 +519,56 @@ def test_failure_after_acquire_releases_the_member(make_cluster, monkeypatch):
   assert isinstance(ei.value.__cause__, SandboxNotReadyError)
   assert b.released_members == [f"{b.batch_id}-2", f"{b.batch_id}-3"]
   assert f._claims_reserved == 1
+
+
+def test_batch_release_cleans_up_snapshot_manual_triggers(make_cluster):
+  c = _batch_cluster(make_cluster)
+  f = _fleet(ClusterRegistry([c]))
+  f.load_tasks(["img", "img", "img"])
+  f.plan()
+
+  h1 = f.acquire(f.tasks[0])
+  snap_engine = MagicMock()
+  h1.sandbox._snapshots = snap_engine
+
+  # If _batch_claim.release() raises (e.g. fallback delete_claim fails on a
+  # stopped batch), delete_manual_triggers() must NOT run so retry state stays,
+  # while close_connection() still closes the local client transport.
+  c.batches[0].error = BatchError("lease lost")
+  c.resources.delete_claim.side_effect = client.ApiException(status=503)
+  with pytest.raises(client.ApiException):
+    f.release(h1)
+  snap_engine.delete_manual_triggers.assert_not_called()
+  assert h1.sandbox._snapshots is snap_engine
+  assert h1.sandbox.close_connection.call_count == 1
+
+  # Once release succeeds, manual triggers are deleted and _snapshots cleared.
+  c.resources.delete_claim.side_effect = None
+  f.release(h1)
+  snap_engine.delete_manual_triggers.assert_called_once_with()
+  assert h1.sandbox._snapshots is None
+  assert h1.sandbox.close_connection.call_count == 2
+
+  # Configured MagicMock(snapshots=...) does not fabricate _snapshots first.
+  c.batches[0].error = None
+  h_mock = f.acquire(f.tasks[1])
+  mock_engine = MagicMock()
+  h_mock.sandbox = MagicMock(
+      claim_name=h_mock.claim_name, sandbox_id=h_mock.sandbox_id,
+      snapshots=mock_engine)
+  f.release(h_mock)
+  mock_engine.delete_manual_triggers.assert_called_once_with()
+  assert h_mock.sandbox.close_connection.call_count == 1
+
+  # Also works via public .snapshots attribute and tolerates best-effort errors.
+  h2 = f.acquire(f.tasks[2])
+  pub_engine = MagicMock()
+  pub_engine.delete_manual_triggers.side_effect = RuntimeError("apiserver blip")
+  h2.sandbox = types.SimpleNamespace(
+      claim_name=h2.claim_name, sandbox_id=h2.sandbox_id, snapshots=pub_engine)
+  f.release(h2)
+  pub_engine.delete_manual_triggers.assert_called_once_with()
+  f.teardown()
 
 
 def test_annotated_and_pinned_acquires_go_through_the_batch(make_cluster):
@@ -1009,4 +1068,179 @@ def test_batch_fail_fast_handles_ordinal_zero_and_continuous_load_after_unparsed
   bg_release.set()
   bg_thread.join(timeout=2.0)
   assert bg_err == [] and len(bg_handle) == 1
+  f.teardown()
+
+
+def test_acquire_batch_and_release_all_run_concurrently_and_preserve_order(make_cluster):
+  c = _batch_cluster(make_cluster)
+  imgs = [f"img-{i}" for i in range(8)]
+  f = _fleet(ClusterRegistry([c]), max_concurrent=8,
+             fail_fast=FailFastPolicy(enabled=False))
+  tasks = f.load_tasks(imgs)
+  f.plan()
+  # Open the batch once first so acquire_batch measures member acquires directly.
+  h_warm = f.acquire(tasks[0])
+  f.release(h_warm)
+  b = c.batches[0]
+  real_acquire = b.acquire
+  real_release_member = b.release_member
+  sleep_s = 0.10
+
+  def slow_acquire(warmpool, timeout=None, *, pod_annotations=None):
+    # Reverse stagger slightly so later tasks complete first while input order stays intact.
+    time.sleep(sleep_s)
+    return real_acquire(warmpool, timeout=timeout, pod_annotations=pod_annotations)
+
+  def slow_release(member):
+    time.sleep(sleep_s)
+    return real_release_member(member)
+
+  b.acquire = slow_acquire
+  b.release_member = slow_release
+
+  t0 = time.monotonic()
+  handles = f.acquire_batch(tasks)
+  acq_dt = time.monotonic() - t0
+  assert acq_dt < 4 * sleep_s, f"acquire_batch took {acq_dt:.3f}s (expected < {4 * sleep_s:.3f}s)"
+  assert [h.task.image for h in handles] == imgs
+
+  t1 = time.monotonic()
+  f.release_all()
+  rel_dt = time.monotonic() - t1
+  assert rel_dt < 4 * sleep_s, f"release_all took {rel_dt:.3f}s (expected < {4 * sleep_s:.3f}s)"
+  assert f.handles() == [] and c.active_claims == 0 and f._claims_reserved == 0
+  f.teardown()
+
+
+def test_acquire_batch_rolls_back_succeeded_handles_on_partial_failure(make_cluster):
+  c = _batch_cluster(make_cluster)
+  imgs = [f"img-{i}" for i in range(6)]
+  f = _fleet(ClusterRegistry([c]), max_concurrent=6,
+             fail_fast=FailFastPolicy(enabled=False))
+  tasks = f.load_tasks(imgs)
+  f.plan()
+  bad_pool = f.plan_.for_image("img-3").pool
+  open_batch = c.sandbox_client.claim_batch.side_effect
+
+  def batch_with_bad_pool(groups, **kwargs):
+    b = open_batch(groups, **kwargs)
+    real_acq = b.acquire
+
+    def maybe_fail(warmpool, timeout=None, *, pod_annotations=None):
+      if warmpool == bad_pool:
+        time.sleep(0.03)
+        raise RuntimeError("boom on img-3")
+      return real_acq(warmpool, timeout=timeout, pod_annotations=pod_annotations)
+
+    b.acquire = maybe_fail
+    return b
+
+  c.sandbox_client.claim_batch.side_effect = batch_with_bad_pool
+  with pytest.raises(RuntimeError, match="boom on img-3"):
+    f.acquire_batch(tasks)
+  assert f.handles() == []
+  assert c.active_claims == 0 and f._claims_reserved == 0
+  assert len(c.batches[0].released_members) == len(c.batches[0].acquired)
+  f.teardown()
+
+  from agent_sandbox_rl.exceptions import FleetOvercommitError
+  from agent_sandbox_rl.testing import FakeFleet
+  fake = FakeFleet(FleetConfig(claim_mode="batch", max_live_sandboxes=2))
+  fake_tasks = fake.load_tasks(["img-0", "img-1", "img-2"])
+  with pytest.raises(FleetOvercommitError):
+    fake.acquire_batch(fake_tasks)
+  assert fake.handles() == [] and fake._claims_reserved == 0
+
+
+def test_release_all_attempts_all_handles_before_reraising_first_error(make_cluster):
+  c = _batch_cluster(make_cluster)
+  f = _fleet(ClusterRegistry([c]), max_concurrent=4,
+             fail_fast=FailFastPolicy(enabled=False))
+  tasks = f.load_tasks(["img"] * 4)
+  f.plan()
+  handles = f.acquire_batch(tasks)
+  b = c.batches[0]
+  bad_claim = handles[1].claim_name
+  real_rel = b.release_member
+
+  def fail_one(member):
+    if member.claim_name == bad_claim:
+      raise RuntimeError("release failed on 1")
+    return real_rel(member)
+
+  b.release_member = fail_one
+  with pytest.raises(RuntimeError, match="release failed on 1"):
+    f.release_all()
+  # All 3 healthy handles were released; only the failed handle stays tracked.
+  assert [h.claim_name for h in f.handles()] == [bad_claim]
+  assert sorted(b.released_members) == sorted(
+      h.claim_name for h in handles if h.claim_name != bad_claim
+  )
+  assert c.active_claims == 1 and f._claims_reserved == 1
+  b.release_member = real_rel
+  f.teardown()
+
+
+def test_teardown_sweeps_remaining_handles_and_pools_when_handle_release_raises(make_cluster):
+  c = _batch_cluster(make_cluster)
+  c.resources.list_warmpools.return_value = ["pool-run-1"]
+  c.resources.list_templates.return_value = ["tmpl-run-1"]
+  f = _fleet(ClusterRegistry([c]), max_concurrent=4,
+             fail_fast=FailFastPolicy(enabled=False))
+  tasks = f.load_tasks(["img", "img"])
+  f.plan()
+  h0 = f.acquire(tasks[0])
+  h1 = f.acquire(tasks[1])
+  assert h0 in f.handles() and h1 in f.handles()
+  h0.release = MagicMock(side_effect=RuntimeError("apiserver 500 on h0"))
+  with pytest.raises(RuntimeError, match="apiserver 500 on h0"):
+    f.teardown()
+  assert h1.claim_name in c.batches[0].released_members
+  c.resources.delete_warmpool.assert_called_once_with("pool-run-1")
+  c.resources.delete_template.assert_called_once_with("tmpl-run-1")
+
+
+def test_dynamic_ondemand_acquires_call_ensure_pool_once_under_concurrency(make_cluster):
+  from agent_sandbox_rl import Task
+  c = _batch_cluster(make_cluster)
+  pool_ready = threading.Event()
+
+  def slow_create_pool(*args, **kwargs):
+    time.sleep(0.03)
+    pool_ready.set()
+
+  c.resources.create_warmpool.side_effect = slow_create_pool
+  open_batch = c.sandbox_client.claim_batch.side_effect
+
+  def checked_open_batch(groups, **kwargs):
+    assert pool_ready.is_set(), "claim_batch ran before on-demand warmpool creation finished"
+    return open_batch(groups, **kwargs)
+
+  c.sandbox_client.claim_batch.side_effect = checked_open_batch
+  f = _fleet(ClusterRegistry([c]), max_concurrent=16,
+             fail_fast=FailFastPolicy(enabled=False))
+
+  barrier = threading.Barrier(10)
+  out = []
+  errs = []
+
+  def worker(i):
+    try:
+      barrier.wait(timeout=5)
+      out.append(f.acquire(Task(id=f"t-{i}", image="unplanned:v1")))
+    except BaseException as exc:  # noqa: BLE001
+      errs.append(exc)
+
+  threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+  for th in threads:
+    th.start()
+  for th in threads:
+    th.join()
+  assert errs == [] and len(out) == 10
+  for j in range(5):
+    out.append(f.acquire(Task(id=f"seq-{j}", image="unplanned:v1")))
+  assert len(out) == 15
+  assert c.resources.ensure_template.call_count == 1
+  assert c.resources.create_warmpool.call_count == 1
+  assert c.active_replicas == 1
   f.teardown()
