@@ -6,6 +6,17 @@ All notable changes to `agent-sandbox-rl`. Format loosely follows
 ## [0.1.0.dev0] — unreleased
 
 ### Added (batch claim mode)
+- **`BatchClaimConfig.max_unbound_claims` (256) holds creates back while that many
+  claims of a cluster are created but not yet Ready.** The controller only waits
+  for a warm sandbox while a claim is younger than its
+  `--sandbox-claim-warm-candidate-grace-period` (2 s), so the last claims of a
+  burst sized to its pool could be started cold beside Ready sandboxes: 4 of 8
+  bursts of 1,000 without it, 0 of 8 with it, at the same claims per second (one
+  cluster, 8 bursts each). An acquire stops waiting once nothing has become Ready
+  for 0.5 s, or after 5 s, so a cold pool loses up to 0.5 s once per stalled burst
+  and at most 5 s per acquire when claims become Ready slowly. `None` or `0` turns
+  it off; raising the controller's grace period is the server-side mitigation.
+  Batch mode only.
 - **Batch releases delete the released claim's Sandbox and pod directly.**
   `Cluster.delete_released_sandbox` runs after a batch claim's delete has succeeded
   (per-member release, bulk `release_all`, and teardown once each batch's claims are
@@ -45,7 +56,7 @@ All notable changes to `agent-sandbox-rl`. Format loosely follows
   permissions from the SDK's batch RBAC (`preflight()` checks `leases` create access
   (dry-run) in `"batch"` mode). `BatchClaimConfig` validates and configures `work_budget`
   (default `3600`), `lease_duration` (default `300`, longer than the SDK's `60` because
-  losing a `Lease` stops the batch), `create_rps` (`None`), and `max_in_flight` (`None`),
+  losing a `Lease` stops the batch), `create_rps` (default `500`), and `max_in_flight` (default `64`),
   auto-sizing each cluster's `urllib3` connection pool for `max_concurrent` and
   `max_in_flight` and raising `AsyncSandboxFleet`'s executor ceiling to `4096`.
 - **Batch handles track liveness, parallel batch acquire/release, fallback release, and fleet teardown across batch restarts.**
@@ -80,6 +91,8 @@ All notable changes to `agent-sandbox-rl`. Format loosely follows
   longest task and rotate a batch claim once less than `2 * longest_task + reset_timeout`
   remains before `claim_expires_at`, leaving headroom before `shutdownTime` deletes the
   claim.
+- **Docs**: README → *Tuning batch claims* says how to choose `concurrency` when most
+  claims start cold, with the measured effect on time to first instruction and wall time.
 
 ### Fixed
 - **Concurrent first acquires build one `SandboxClient` per cluster.**

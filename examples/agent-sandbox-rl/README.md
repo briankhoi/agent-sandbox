@@ -677,8 +677,67 @@ fleet = SandboxFleet(FleetConfig(
 
 **BatchClaimConfig:** `work_budget` (3600), `lease_duration` (300, longer than the
 SDK's 60 because losing the Lease ends every rollout in flight on the batch, and each
-fleet process renews its own), `create_rps` and `max_in_flight` (None, the SDK's
-defaults of 50 and 20, which pace and cap creates only, not the wait for Ready).
+fleet process renews its own), `create_rps` (500) and `max_in_flight` (64), which pace
+and cap API requests only, not the wait for Ready. Pass `None` for either to use the
+SDK's defaults of 50 and 20. `max_unbound_claims` (256) holds creates back while that
+many claims of a cluster are created but not yet Ready; `None` or `0` turns it off.
+
+#### Tuning batch claims
+
+The defaults were chosen on GKE clusters of 10 and 20 `n2-standard-32` gVisor nodes
+with a controller running 500 claim workers. Measured there:
+
+- **`max_in_flight`** made no difference to wall time between 64, 128 and 256, for
+  500 claims at concurrency 500 and for 1,000 claims at concurrency 200. Claim
+  throughput was limited by the controller, whose claim workers were all busy during
+  a burst, not by the client. Raising it adds API-server load without a measured
+  gain; lower it on a small or shared control plane.
+- **`create_rps`** applies only to creates that no Ready warm sandbox covers. With
+  pools half the size of the workload, 50, 500 and 2,000 gave the same wall time
+  (33.3–33.5 s for 1,000 tasks); only the slowest claims moved (time to first
+  instruction p99 9.9 s, 8.6 s and 8.2 s). Lower it if the API server returns 429s.
+- A fleet whose pools already hold a Ready sandbox for every claim is not paced by
+  `create_rps` at all, so sizing pools to the workload (`warm_per_task=True`) matters
+  more than either setting.
+- **`max_unbound_claims`** is for a burst the size of its warm pool. The controller
+  waits for a warm sandbox only while a claim is younger than its
+  `--sandbox-claim-warm-candidate-grace-period` (2 s from the claim's creation). The
+  last claims of a burst can find the pool's last Ready sandboxes held by other
+  reconciles, and are then started cold beside them unless they are still young
+  enough to wait.
+  With 1,000 claims against a pool of 1,000 on one cluster, 4 of 8 bursts had 18 to
+  54 cold starts without it and 0 of 8 with it at 256, at the same claims per second
+  (8 bursts each). It is a target rather than a hard bound: an acquire stops waiting
+  once nothing has become Ready for 0.5 s, or after 5 s. So a burst on a pool that
+  is cold-starting loses up to 0.5 s once, and an acquire on a pool whose claims
+  become Ready slowly but steadily waits at most 5 s. Set it to `None` or `0` to
+  turn it off. Raising the controller's grace period is the server-side mitigation:
+  15 s also gave 0 of 8 there.
+
+The benchmarks in this repository pass both values explicitly; they equal the defaults.
+
+**Concurrency when most claims start cold.** When pools hold fewer Ready sandboxes
+than an image has tasks, most claims wait for a new pod, and the cluster readies pods
+at its own rate. Claims in flight beyond that rate only wait longer: time to first
+instruction grows with `concurrency` while tasks per second stay the same. Measured
+on one 10-node cluster, 3,000 tasks over 500 images with one warm sandbox per image
+(16–18 tasks/s at every setting, all tasks ok):
+
+| `concurrency` | wall | time to first instruction p50 | p99 |
+| --- | --- | --- | --- |
+| 500 | 164 s | 18.8 s | 40.7 s |
+| 250 | 168–187 s | 11–12 s | 27 s |
+| 150 | 170–181 s | 6.6–6.9 s | 17–18 s |
+
+Lower concurrency cost 3–14% more wall time in these runs; the larger figures came
+from runs that followed a `per_claim` job, so the cost is not settled. To pick a
+value, read `fleet.report.summary()` from one run: tasks per second is tasks ok over
+`TOTAL`, and the average claim time is the `claim` line's total over its `n`. If the
+average claim time is close to `concurrency` divided by tasks per second, claims are
+queueing, and a `concurrency` near tasks per second times the claim time of the
+fastest cold claims (about 6 s here) gives the same throughput with shorter waits.
+This does not apply when pools already hold a Ready sandbox for every claim: those
+claims do not wait for a pod, and higher concurrency finishes sooner.
 
 ## Configuration reference
 
