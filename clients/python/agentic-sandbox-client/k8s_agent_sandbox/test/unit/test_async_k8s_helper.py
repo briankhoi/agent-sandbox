@@ -1741,7 +1741,10 @@ class TestAsyncK8sHelperBatchMethods(unittest.IsolatedAsyncioTestCase):
             side_effect=[
                 {
                     "metadata": {"continue": "tok-1"},
-                    "items": [{"metadata": {"name": "pool-a"}, "status": {"readyReplicas": 3}}],
+                    "items": [
+                        {"metadata": {"name": "pool-a"}, "status": {"readyReplicas": 3}},
+                        {"metadata": {"name": "pool-stale"}, "status": {"readyReplicas": 9}},
+                    ],
                 },
                 client.ApiException(status=410),
                 {
@@ -1759,7 +1762,11 @@ class TestAsyncK8sHelperBatchMethods(unittest.IsolatedAsyncioTestCase):
         )
         ready = await self.helper.list_sandbox_warmpools_ready("default", _request_timeout=15)
         self.assertEqual(ready, {"pool-a": 7, "pool-b": 4, "pool-c": 0})
-        self.assertEqual(api.list_namespaced_custom_object.await_count, 4)
+        self.assertNotIn("pool-stale", ready)
+        self.assertEqual(
+            [c.kwargs.get("_continue") for c in api.list_namespaced_custom_object.await_args_list],
+            [None, "tok-1", None, "tok-2"],
+        )
 
 
 class TestAsyncK8sHelperBatchRawDrain(unittest.IsolatedAsyncioTestCase):

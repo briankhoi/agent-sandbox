@@ -253,7 +253,7 @@ class K8sHelper:
         self.injected_api_client = api_client
         self._owned_api_client: client.ApiClient | None = None
         self._batch_api_client: client.ApiClient | None = None
-        self._bulk_ext_list_forbidden: bool = False
+        self._bulk_ext_list_forbidden: set[tuple[str, str]] = set()
         try:
             if api_client is None:
                 try:
@@ -333,7 +333,10 @@ class K8sHelper:
                 pair) forwarded to the underlying urllib3 request.
             batch: If ``True``, route the request through the unretried batch
                 custom-object client so connection errors, read errors, and
-                ``Retry-After`` responses surface after one attempt.
+                ``Retry-After`` responses surface after one attempt. On the
+                stock client, the response body is drained without JSON decoding
+                and the submitted ``manifest`` dict (without server-assigned
+                metadata such as ``uid`` or ``resourceVersion``) is returned.
         """
         updated_annotations = dict(annotations) if annotations else {}
         if CLIENT_REQUEST_TIME_ANNOTATION not in updated_annotations:
@@ -1121,10 +1124,11 @@ class K8sHelper:
         if remaining <= 0:
             raise TimeoutError(f"{kind} list exceeded its deadline")
         if _request_timeout is None:
-            return remaining
+            return (remaining, remaining)
         if isinstance(_request_timeout, tuple):
             return (min(float(_request_timeout[0]), remaining), min(float(_request_timeout[1]), remaining))
-        return min(float(_request_timeout), remaining)
+        bounded = min(float(_request_timeout), remaining)
+        return (bounded, bounded)
 
     def list_sandbox_warmpools_ready(
         self,
