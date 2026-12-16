@@ -1441,6 +1441,7 @@ class AsyncSandboxBatch:
                 ``status.readyReplicas`` count.
 
         Raises:
+            ValueError: If a pool name is not a ``str`` or a ready count is not an ``int`` (or is a ``bool``).
             BatchError: If this handle has been detached or released, or once its Lease expires.
         """
         if not ready_by_pool:

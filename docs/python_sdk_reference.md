@@ -1402,6 +1402,7 @@ flight on that pool.
 
 **Raises**:
 
+- `ValueError` - If a pool name is not a ``str`` or a ready count is not an ``int`` (or is a ``bool``).
 - `BatchError` - If this handle has been detached or released, or once its Lease expires.
 
 <a id="k8s_agent_sandbox.sandbox_batch.SandboxBatch.release_member"></a>
