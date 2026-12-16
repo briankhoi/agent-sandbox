@@ -1822,9 +1822,6 @@ class TestAsyncK8sHelperBatchRawDrain(unittest.IsolatedAsyncioTestCase):
 
     async def test_stock_watch_skips_deserialization_and_preserves_bookmark_and_410(self):
         api_client = MagicMock()
-        api_client.deserialize.side_effect = AssertionError(
-            "stock async watch must not call ApiClient.deserialize"
-        )
         helper = AsyncK8sHelper(api_client=api_client)
         await helper._ensure_initialized()
 
@@ -1846,11 +1843,16 @@ class TestAsyncK8sHelperBatchRawDrain(unittest.IsolatedAsyncioTestCase):
         api_client.call_api = AsyncMock(return_value=resp)
 
         seen: list[tuple[str, dict[str, Any]]] = []
-        with self.assertRaises(client.ApiException) as ctx:
-            async for event in helper.watch_sandbox_claims(
-                "default", "agents.x-k8s.io/batch-id=b1", "9", 30
-            ):
-                seen.append((event["type"], event["object"]))
+        with patch.object(
+            client.ApiClient,
+            "deserialize",
+            side_effect=AssertionError("stock async watch must not call ApiClient.deserialize"),
+        ):
+            with self.assertRaises(client.ApiException) as ctx:
+                async for event in helper.watch_sandbox_claims(
+                    "default", "agents.x-k8s.io/batch-id=b1", "9", 30
+                ):
+                    seen.append((event["type"], event["object"]))
         self.assertEqual(ctx.exception.status, 410)
         self.assertEqual(
             seen,

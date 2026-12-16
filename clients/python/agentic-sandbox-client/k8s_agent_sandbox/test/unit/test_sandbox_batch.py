@@ -6510,17 +6510,32 @@ class TestReleaseAllMembers(BaseClaimBatchTest):
         batch._warm_credit._read_at["pool-a"] = -100.0
         batch._warm_credit._read_at["pool-b"] = -100.0
 
+        list_entered = threading.Event()
+        release_list = threading.Event()
+        self.addCleanup(release_list.set)
+
+        def _gated_list(*args, **kwargs):
+            list_entered.set()
+            release_list.wait(5.0)
+            return {"pool-a": 4, "pool-b": 3}
+
         with patch.object(
             K8sHelper,
             "list_sandbox_warmpools_ready",
-            return_value={"pool-a": 4, "pool-b": 3},
+            side_effect=_gated_list,
         ) as m_list, patch.object(
             K8sHelper,
             "get_sandbox_warmpool",
             return_value={"status": {"readyReplicas": 2}},
         ) as m_get:
-            batch._refresh_warm_credit("pool-a", time.monotonic() + 10.0, 0)
-            batch._refresh_warm_credit("pool-b", time.monotonic() + 10.0, 0)
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f1 = ex.submit(batch._refresh_warm_credit, "pool-a", time.monotonic() + 10.0, 0)
+                self.assertTrue(list_entered.wait(5.0))
+                f2 = ex.submit(batch._refresh_warm_credit, "pool-b", time.monotonic() + 10.0, 0)
+                time.sleep(0.02)
+                release_list.set()
+                f1.result(timeout=5.0)
+                f2.result(timeout=5.0)
             self.assertEqual(m_list.call_count, 1)
             m_get.assert_not_called()
             self.assertTrue(batch._warm_credit.take("pool-a"))
