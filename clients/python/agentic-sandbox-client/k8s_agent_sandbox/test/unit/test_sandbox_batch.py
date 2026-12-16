@@ -6621,9 +6621,58 @@ class TestReleaseAllMembers(BaseClaimBatchTest):
             return_value={"metadata": {"name": "tmpl-a"}},
         ):
             batch.precheck_pools([f"pool-rbac-{i}" for i in range(4)], 5.0)
-        self.assertTrue(real_helper._bulk_ext_list_forbidden)
+        self.assertIn(("default", "sandboxwarmpools"), real_helper._bulk_ext_list_forbidden)
+        self.assertNotIn(("default", "sandboxtemplates"), real_helper._bulk_ext_list_forbidden)
+        self.assertNotIn(("other-ns", "sandboxwarmpools"), real_helper._bulk_ext_list_forbidden)
         self.assertEqual(m_get_wp.call_count, 4)
         self.assertTrue(batch._warm_credit.take("pool-rbac-0"))
+
+        # Single-pool precheck_pools reserves only 1 permit, leaving other max_in_flight permits free.
+        batch._in_flight = threading.Semaphore(4)
+        batch._max_in_flight = 4
+        free_permits_during_get: list[int] = []
+
+        def _get_one_pool(name, namespace, _request_timeout=None):
+            acquired = 0
+            while batch._in_flight.acquire(blocking=False):
+                acquired += 1
+            free_permits_during_get.append(acquired)
+            for _ in range(acquired):
+                batch._in_flight.release()
+            return {"spec": {"sandboxTemplateRef": {"name": "tmpl-a"}}, "status": {"readyReplicas": 1}}
+
+        with patch.object(K8sHelper, "get_sandbox_warmpool", side_effect=_get_one_pool), \
+             patch.object(K8sHelper, "get_sandbox_template", return_value={"metadata": {"name": "tmpl-a"}}):
+            batch.precheck_pools(["pool-single-permit"], 5.0)
+        self.assertEqual(free_permits_during_get, [3])
+
+        # Multi-pool failure cancels sibling shared futures instead of failing another valid pool's waiter.
+        entered = threading.Event()
+        release_get = threading.Event()
+
+        def _get_mixed_pool(name, namespace, _request_timeout=None):
+            if name == "pool-ok":
+                entered.set()
+                release_get.wait(5.0)
+                return {"spec": {"sandboxTemplateRef": {"name": "tmpl-a"}}, "status": {"readyReplicas": 1}}
+            return None
+
+        sibling_fut_ref: list[Future[None]] = []
+
+        def _run_precheck():
+            with self.assertRaises(SandboxWarmPoolNotFoundError):
+                batch.precheck_pools(["pool-ok", "pool-missing"], 5.0)
+
+        with patch.object(K8sHelper, "get_sandbox_warmpool", side_effect=_get_mixed_pool), \
+             patch.object(K8sHelper, "get_sandbox_template", return_value={"metadata": {"name": "tmpl-a"}}):
+            t = threading.Thread(target=_run_precheck)
+            t.start()
+            self.assertTrue(entered.wait(5.0))
+            with batch._lock:
+                sibling_fut_ref.append(batch._prechecks["pool-ok"])
+            release_get.set()
+            t.join(5.0)
+        self.assertTrue(sibling_fut_ref[0].cancelled())
 
 
 if __name__ == "__main__":

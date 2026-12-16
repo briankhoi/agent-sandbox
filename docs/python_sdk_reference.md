@@ -1360,7 +1360,9 @@ Bulk-verifies unchecked warm pools and their templates, seeding their Ready cred
 
 Shares ``self._prechecks`` with concurrent ``acquire()`` calls so each pool is checked at
 most once, and bounds concurrent API requests strictly to the number of ``max_in_flight``
-permits acquired so the watch and Lease renewal connections keep their headroom.
+permits acquired so the watch and Lease renewal connections keep their headroom. Pools
+undergoing an active ``release_group()`` or ``release_members()`` sweep are skipped and
+verified by the next ``acquire()``.
 
 **Arguments**:
 
@@ -1375,6 +1377,8 @@ permits acquired so the watch and Lease renewal connections keep their headroom.
 - `BatchTimeoutError` - If the pools are not checked within ``timeout``.
 - `SandboxWarmPoolNotFoundError` - If a warm pool does not exist.
 - `SandboxTemplateNotFoundError` - If a warm pool's template does not exist or it names none.
+- `ApiException` - If the Kubernetes API rejects a warm-pool or template read (for example
+  403 Forbidden), or transport errors occur before ``timeout``.
 
 <a id="k8s_agent_sandbox.sandbox_batch.SandboxBatch.seed_checked_pools"></a>
 
@@ -1387,7 +1391,8 @@ def seed_checked_pools(ready_by_pool: Mapping[str, int]) -> None
 Marks caller-verified warm pools as checked and records their Ready replica credit.
 
 Replenishes credit on pools that were already checked in an earlier step or epoch so long
-as no ``acquire()`` or ``release_group()`` sweep is currently in flight on that pool.
+as no ``acquire()``, ``release_group()``, or ``release_members()`` sweep is currently in
+flight on that pool.
 
 **Arguments**:
 
@@ -1397,6 +1402,7 @@ as no ``acquire()`` or ``release_group()`` sweep is currently in flight on that 
 
 **Raises**:
 
+- `ValueError` - If a pool name is not a ``str`` or a ready count is not an ``int`` (or is a ``bool``).
 - `BatchError` - If this handle has been detached or released, or once its Lease expires.
 
 <a id="k8s_agent_sandbox.sandbox_batch.SandboxBatch.release_member"></a>

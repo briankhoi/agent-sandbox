@@ -6736,7 +6736,9 @@ class TestAsyncReleaseAllMembers(BaseClaimBatchTest):
             new=AsyncMock(return_value={"metadata": {"name": "tmpl-a"}}),
         ):
             await batch.precheck_pools([f"pool-rbac-{i}" for i in range(4)], 5.0)
-        self.assertTrue(real_helper._bulk_ext_list_forbidden)
+        self.assertIn(("default", "sandboxwarmpools"), real_helper._bulk_ext_list_forbidden)
+        self.assertNotIn(("default", "sandboxtemplates"), real_helper._bulk_ext_list_forbidden)
+        self.assertNotIn(("other-ns", "sandboxwarmpools"), real_helper._bulk_ext_list_forbidden)
         self.assertEqual(m_get_wp.await_count, 4)
         self.assertTrue(batch._warm_credit.take("pool-rbac-0"))
 
@@ -6746,7 +6748,7 @@ class TestAsyncReleaseAllMembers(BaseClaimBatchTest):
         self.assertNotIn("pool-good", batch._checked_pools)
 
         # CancelledError / non-403 error in concurrent bulk LIST propagates even if sibling returned 403.
-        real_helper._bulk_ext_list_forbidden = False
+        real_helper._bulk_ext_list_forbidden.clear()
         real_helper.custom_objects_api = k8s_client.CustomObjectsApi(MagicMock())
         batch._in_flight = asyncio.Semaphore(4)
         batch._max_in_flight = 4
@@ -6761,6 +6763,45 @@ class TestAsyncReleaseAllMembers(BaseClaimBatchTest):
         ):
             with self.assertRaises(asyncio.CancelledError):
                 await batch.precheck_pools([f"pool-cancel-{i}" for i in range(4)], 5.0)
+
+        # Single-pool precheck_pools reserves only 1 permit, leaving other max_in_flight permits free.
+        free_permits_during_get: list[int] = []
+
+        async def _get_one_pool(name, namespace, _request_timeout=None):
+            acquired = 0
+            while not batch._in_flight.locked():
+                await batch._in_flight.acquire()
+                acquired += 1
+            free_permits_during_get.append(acquired)
+            for _ in range(acquired):
+                batch._in_flight.release()
+            return {"spec": {"sandboxTemplateRef": {"name": "tmpl-a"}}, "status": {"readyReplicas": 1}}
+
+        with patch.object(AsyncK8sHelper, "get_sandbox_warmpool", side_effect=_get_one_pool), \
+             patch.object(AsyncK8sHelper, "get_sandbox_template", new=AsyncMock(return_value={"metadata": {"name": "tmpl-a"}})):
+            await batch.precheck_pools(["pool-single-permit"], 5.0)
+        self.assertEqual(free_permits_during_get, [3])
+
+        # Multi-pool failure cancels sibling shared futures instead of failing another valid pool's waiter.
+        entered = asyncio.Event()
+        release_get = asyncio.Event()
+
+        async def _get_mixed_pool(name, namespace, _request_timeout=None):
+            if name == "pool-ok":
+                entered.set()
+                await release_get.wait()
+                return {"spec": {"sandboxTemplateRef": {"name": "tmpl-a"}}, "status": {"readyReplicas": 1}}
+            return None
+
+        with patch.object(AsyncK8sHelper, "get_sandbox_warmpool", side_effect=_get_mixed_pool), \
+             patch.object(AsyncK8sHelper, "get_sandbox_template", new=AsyncMock(return_value={"metadata": {"name": "tmpl-a"}})):
+            task = asyncio.create_task(batch.precheck_pools(["pool-ok", "pool-missing"], 5.0))
+            await entered.wait()
+            sibling_fut = batch._prechecks["pool-ok"]
+            release_get.set()
+            with self.assertRaises(SandboxWarmPoolNotFoundError):
+                await task
+        self.assertTrue(sibling_fut.cancelled())
 
 
 if __name__ == "__main__":
