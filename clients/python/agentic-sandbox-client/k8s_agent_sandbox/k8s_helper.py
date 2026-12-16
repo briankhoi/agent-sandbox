@@ -1112,6 +1112,15 @@ class K8sHelper:
         )
         _drain_urllib3_response(response)
 
+    def _normalize_request_timeout(
+        self,
+        _request_timeout: float | tuple[float, float] | None,
+    ) -> float | tuple[float, float] | None:
+        """Converts scalar float timeouts into ``(connect, read)`` tuples so Kubernetes 35 enforces them."""
+        if isinstance(_request_timeout, float):
+            return (_request_timeout, _request_timeout)
+        return _request_timeout
+
     def _bounded_page_timeout(
         self,
         _request_timeout: float | tuple[float, float] | None,
@@ -1119,7 +1128,7 @@ class K8sHelper:
         kind: str,
     ) -> float | tuple[float, float] | None:
         if deadline is None:
-            return _request_timeout
+            return self._normalize_request_timeout(_request_timeout)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError(f"{kind} list exceeded its deadline")
@@ -1292,7 +1301,7 @@ class K8sHelper:
                 namespace=namespace,
                 plural=plural,
                 name=name,
-                _request_timeout=_request_timeout,
+                _request_timeout=self._normalize_request_timeout(_request_timeout),
             ))
         except client.ApiException as e:
             if e.status == 404:

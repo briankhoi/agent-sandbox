@@ -1362,7 +1362,8 @@ Shares ``self._prechecks`` with concurrent ``acquire()`` calls so each pool is c
 most once, and bounds concurrent API requests strictly to the number of ``max_in_flight``
 permits acquired so the watch and Lease renewal connections keep their headroom. Pools
 undergoing an active ``release_group()`` or ``release_members()`` sweep are skipped and
-verified by the next ``acquire()``.
+verified by the next ``acquire()``. Transport errors occurring before ``timeout`` propagate
+unchanged when the batch is healthy.
 
 **Arguments**:
 
@@ -1378,7 +1379,7 @@ verified by the next ``acquire()``.
 - `SandboxWarmPoolNotFoundError` - If a warm pool does not exist.
 - `SandboxTemplateNotFoundError` - If a warm pool's template does not exist or it names none.
 - `ApiException` - If the Kubernetes API rejects a warm-pool or template read (for example
-  403 Forbidden), or transport errors occur before ``timeout``.
+  403 Forbidden).
 
 <a id="k8s_agent_sandbox.sandbox_batch.SandboxBatch.seed_checked_pools"></a>
 
@@ -1390,9 +1391,10 @@ def seed_checked_pools(ready_by_pool: Mapping[str, int]) -> None
 
 Marks caller-verified warm pools as checked and records their Ready replica credit.
 
-Replenishes credit on pools that were already checked in an earlier step or epoch so long
-as no ``acquire()``, ``release_group()``, or ``release_members()`` sweep is currently in
-flight on that pool.
+Skips any pool undergoing an active ``release_group()`` / ``release_members()`` sweep or
+an in-flight ``acquire()`` precheck (neither marking it checked nor recording credit). For
+a pool with an ``acquire()`` claim create already in flight, marks it checked without
+overwriting its credit.
 
 **Arguments**:
 

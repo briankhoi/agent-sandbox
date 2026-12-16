@@ -2189,6 +2189,65 @@ class TestK8sHelperBatchRawDrain(unittest.TestCase):
             http_resp.stream.assert_called_once_with(decode_content=False)
             http_resp.release_conn.assert_called_once()
 
+    def test_fractional_float_timeouts_normalize_to_tuple_on_list_and_get(self):
+        api_client = client.ApiClient()
+        self.addCleanup(api_client.close)
+        helper = K8sHelper(api_client=api_client)
+        self.addCleanup(helper.close)
+        with patch.object(
+            helper._batch_custom_objects_api,
+            "list_namespaced_custom_object",
+            return_value={"metadata": {}, "items": []},
+        ) as m_list, patch.object(
+            helper._batch_custom_objects_api,
+            "get_namespaced_custom_object",
+            return_value={"metadata": {"name": "pool-a"}},
+        ) as m_get:
+            helper.list_sandbox_warmpools_ready("default", _request_timeout=0.05)
+            self.assertEqual(m_list.call_args.kwargs["_request_timeout"], (0.05, 0.05))
+            helper.get_sandbox_warmpool("pool-a", "default", _request_timeout=0.05)
+            self.assertEqual(m_get.call_args.kwargs["_request_timeout"], (0.05, 0.05))
+            helper.get_sandbox_template("tmpl-a", "default", _request_timeout=15)
+            self.assertEqual(m_get.call_args.kwargs["_request_timeout"], 15)
+
+    def test_stock_watch_skips_deserialization_and_preserves_bookmark_and_410(self):
+        import urllib3
+
+        api_client = client.ApiClient(configuration=client.Configuration(host="https://localhost:6443"))
+        self.addCleanup(api_client.close)
+        helper = K8sHelper(api_client=api_client)
+        self.addCleanup(helper.close)
+        lines = [
+            b'{"type":"ADDED","object":{"metadata":{"name":"b1-0","resourceVersion":"10"}}}\n',
+            b'{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"11"}}}\n',
+            b'{"type":"ERROR","object":{"kind":"Status","code":410,"reason":"Expired","message":"too old"}}\n',
+        ]
+        stream_resp = MagicMock(spec=urllib3.HTTPResponse, status=200, reason="OK", headers={}, closed=True)
+        stream_resp.stream.return_value = iter(lines)
+        seen: list[tuple[str, dict[str, Any]]] = []
+        with patch.object(
+            urllib3.PoolManager,
+            "request",
+            return_value=stream_resp,
+        ), patch.object(
+            client.ApiClient,
+            "deserialize",
+            side_effect=AssertionError("stock watch must not call ApiClient.deserialize"),
+        ):
+            with self.assertRaises(client.ApiException) as ctx:
+                for event in helper.watch_sandbox_claims(
+                    "default", "agents.x-k8s.io/batch-id=b1", "9", 30
+                ):
+                    seen.append((event["type"], event["object"]))
+        self.assertEqual(ctx.exception.status, 410)
+        self.assertEqual(
+            seen,
+            [
+                ("ADDED", {"metadata": {"name": "b1-0", "resourceVersion": "10"}}),
+                ("BOOKMARK", {"metadata": {"resourceVersion": "11"}}),
+            ],
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

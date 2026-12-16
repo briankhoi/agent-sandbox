@@ -1820,6 +1820,46 @@ class TestAsyncK8sHelperBatchRawDrain(unittest.IsolatedAsyncioTestCase):
         broken_resp.close.assert_called_once()
         broken_resp.release.assert_called_once()
 
+    async def test_stock_watch_skips_deserialization_and_preserves_bookmark_and_410(self):
+        api_client = MagicMock()
+        api_client.deserialize.side_effect = AssertionError(
+            "stock async watch must not call ApiClient.deserialize"
+        )
+        helper = AsyncK8sHelper(api_client=api_client)
+        await helper._ensure_initialized()
+
+        lines = [
+            b'{"type":"ADDED","object":{"metadata":{"name":"b1-0","resourceVersion":"10"}}}\n',
+            b'{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"11"}}}\n',
+            b'{"type":"ERROR","object":{"kind":"Status","code":410,"reason":"Expired","message":"too old"}}\n',
+        ]
+
+        class _LineContent:
+            def __init__(self, chunks):
+                self._it = iter(chunks)
+
+            async def readline(self):
+                return next(self._it, b"")
+
+        resp = MagicMock(spec=aiohttp.ClientResponse, status=200, headers={})
+        resp.content = _LineContent(lines)
+        api_client.call_api = AsyncMock(return_value=resp)
+
+        seen: list[tuple[str, dict[str, Any]]] = []
+        with self.assertRaises(client.ApiException) as ctx:
+            async for event in helper.watch_sandbox_claims(
+                "default", "agents.x-k8s.io/batch-id=b1", "9", 30
+            ):
+                seen.append((event["type"], event["object"]))
+        self.assertEqual(ctx.exception.status, 410)
+        self.assertEqual(
+            seen,
+            [
+                ("ADDED", {"metadata": {"name": "b1-0", "resourceVersion": "10"}}),
+                ("BOOKMARK", {"metadata": {"resourceVersion": "11"}}),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

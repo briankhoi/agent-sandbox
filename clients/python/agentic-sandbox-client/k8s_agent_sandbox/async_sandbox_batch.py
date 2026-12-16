@@ -1265,7 +1265,8 @@ class AsyncSandboxBatch:
         most once, and bounds concurrent API requests strictly to the number of ``max_in_flight``
         permits acquired so the watch and Lease renewal connections keep their headroom. Pools
         undergoing an active ``release_group()`` or ``release_members()`` sweep are skipped and
-        verified by the next ``acquire()``.
+        verified by the next ``acquire()``. Transport errors occurring before ``timeout`` propagate
+        unchanged when the batch is healthy.
 
         Args:
             warmpools: Names of ``SandboxWarmPool`` resources to verify in ``self.namespace``.
@@ -1278,7 +1279,7 @@ class AsyncSandboxBatch:
             SandboxWarmPoolNotFoundError: If a warm pool does not exist.
             SandboxTemplateNotFoundError: If a warm pool's template does not exist or it names none.
             ApiException: If the Kubernetes API rejects a warm-pool or template read (for example
-                403 Forbidden), or transport errors occur before ``timeout``.
+                403 Forbidden).
         """
         wait = batch_utils.positive_number("timeout", timeout, self._quorum_timeout)
         deadline = time.monotonic() + wait
@@ -1432,9 +1433,10 @@ class AsyncSandboxBatch:
     async def seed_checked_pools(self, ready_by_pool: Mapping[str, int]) -> None:
         """Marks caller-verified warm pools as checked and records their Ready replica credit.
 
-        Replenishes credit on pools that were already checked in an earlier step or epoch so long
-        as no ``acquire()``, ``release_group()``, or ``release_members()`` sweep is currently in
-        flight on that pool.
+        Skips any pool undergoing an active ``release_group()`` / ``release_members()`` sweep or
+        an in-flight ``acquire()`` precheck (neither marking it checked nor recording credit). For
+        a pool with an ``acquire()`` claim create already in flight, marks it checked without
+        overwriting its credit.
 
         Args:
             ready_by_pool: Mapping from verified ``SandboxWarmPool`` name to observed
@@ -1488,8 +1490,14 @@ class AsyncSandboxBatch:
                 return
             wp_list_key = (self.namespace, WARMPOOL_PLURAL_NAME)
             forbidden = getattr(helper, "_bulk_ext_list_forbidden", ())
+            due_count = 0
+            for p in self._checked_pools:
+                if self._warm_credit.refresh_due(p) and not self._state.release_sweeping(p):
+                    due_count += 1
+                    if due_count > 1:
+                        break
             use_bulk = (
-                len(self._checked_pools) > 1
+                due_count > 1
                 and type(helper) is AsyncK8sHelper
                 and wp_list_key not in forbidden
                 and "get_sandbox_warmpool" not in helper.__dict__

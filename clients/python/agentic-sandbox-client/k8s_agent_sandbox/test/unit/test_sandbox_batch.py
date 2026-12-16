@@ -6497,6 +6497,7 @@ class TestReleaseAllMembers(BaseClaimBatchTest):
             [BatchGroup(warmpool="pool-a", size=0), BatchGroup(warmpool="pool-b", size=0)],
             max_in_flight=4,
         )
+        batch._stop_background_threads()
         api_client = k8s_client.ApiClient()
         self.addCleanup(api_client.close)
         real_helper = K8sHelper(api_client=api_client)
@@ -6513,13 +6514,26 @@ class TestReleaseAllMembers(BaseClaimBatchTest):
             K8sHelper,
             "list_sandbox_warmpools_ready",
             return_value={"pool-a": 4, "pool-b": 3},
-        ) as m_list, patch.object(K8sHelper, "get_sandbox_warmpool") as m_get:
+        ) as m_list, patch.object(
+            K8sHelper,
+            "get_sandbox_warmpool",
+            return_value={"status": {"readyReplicas": 2}},
+        ) as m_get:
             batch._refresh_warm_credit("pool-a", time.monotonic() + 10.0, 0)
             batch._refresh_warm_credit("pool-b", time.monotonic() + 10.0, 0)
             self.assertEqual(m_list.call_count, 1)
             m_get.assert_not_called()
             self.assertTrue(batch._warm_credit.take("pool-a"))
             self.assertTrue(batch._warm_credit.take("pool-b"))
+
+            # When only one checked pool is due, refresh uses a named GET instead of a namespace LIST.
+            while batch._warm_credit.take("pool-a"):
+                pass
+            batch._warm_credit._read_at["pool-a"] = -100.0
+            batch._refresh_warm_credit("pool-a", time.monotonic() + 10.0, 0)
+            self.assertEqual(m_list.call_count, 1)
+            m_get.assert_called_once()
+            self.assertTrue(batch._warm_credit.take("pool-a"))
 
     def test_precheck_pools_fences_against_concurrent_release_group(self):
         helper = self.cluster.helper
@@ -6658,20 +6672,16 @@ class TestReleaseAllMembers(BaseClaimBatchTest):
             return None
 
         sibling_fut_ref: list[Future[None]] = []
-
-        def _run_precheck():
-            with self.assertRaises(SandboxWarmPoolNotFoundError):
-                batch.precheck_pools(["pool-ok", "pool-missing"], 5.0)
-
         with patch.object(K8sHelper, "get_sandbox_warmpool", side_effect=_get_mixed_pool), \
              patch.object(K8sHelper, "get_sandbox_template", return_value={"metadata": {"name": "tmpl-a"}}):
-            t = threading.Thread(target=_run_precheck)
-            t.start()
-            self.assertTrue(entered.wait(5.0))
-            with batch._lock:
-                sibling_fut_ref.append(batch._prechecks["pool-ok"])
-            release_get.set()
-            t.join(5.0)
+            with ThreadPoolExecutor(max_workers=1) as ex:
+                run_fut = ex.submit(batch.precheck_pools, ["pool-ok", "pool-missing"], 5.0)
+                self.assertTrue(entered.wait(5.0))
+                with batch._lock:
+                    sibling_fut_ref.append(batch._prechecks["pool-ok"])
+                release_get.set()
+                with self.assertRaises(SandboxWarmPoolNotFoundError):
+                    run_fut.result(timeout=5.0)
         self.assertTrue(sibling_fut_ref[0].cancelled())
 
 
